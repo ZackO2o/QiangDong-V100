@@ -1090,6 +1090,78 @@ qd_qk_norm_rope_kernel(
     }
 }
 
+// ---- 9B. QK-Norm + Qwen3-VL 3D Interleaved M-RoPE (`sections=[11, 11, 10]`, `axis = tid % 3`) + Exact 512K YaRN ----
+__global__ void __launch_bounds__(256)
+qd_qk_norm_mrope_kernel(
+    float* __restrict__ q, float* __restrict__ k,
+    const float* __restrict__ q_norm_w, const float* __restrict__ k_norm_w,
+    const int32_t* __restrict__ pos_thw, // [M, 3]: (T, H, W) per token
+    int M, int n_heads, int n_kv_heads, int head_dim,
+    int rope_dim, float freq_base, float eps,
+    float yarn_scale, int yarn_orig_ctx
+) {
+    int total_h = n_heads + n_kv_heads;
+    int bh = blockIdx.x;
+    int m = bh / total_h;
+    int h = bh % total_h;
+    if (m >= M) return;
+
+    bool is_q = (h < n_heads);
+    float* vec = is_q
+        ? (q + ((size_t)m * n_heads + h) * head_dim)
+        : (k + ((size_t)m * n_kv_heads + (h - n_heads)) * head_dim);
+    const float* nw = is_q ? q_norm_w : k_norm_w;
+
+    int tid = threadIdx.x;
+    float v = (tid < head_dim) ? vec[tid] : 0.0f;
+    float sq = qd_warp_sum(v * v);
+    __shared__ float smem[8];
+    int wid = tid >> 5, lane = tid & 31;
+    if (lane == 0) smem[wid] = sq;
+    __syncthreads();
+    if (wid == 0) {
+        float s = (lane < 8) ? smem[lane] : 0.0f;
+        s = qd_warp_sum(s);
+        if (lane == 0) {
+            float rms_inv = rsqrtf(s / (float)head_dim + eps);
+            if (yarn_scale > 1.0f) {
+                rms_inv *= sqrtf(1.0f + 0.1f * logf(yarn_scale));
+            }
+            smem[0] = rms_inv;
+        }
+    }
+    __syncthreads();
+    if (tid < head_dim) vec[tid] = v * smem[0] * nw[tid];
+    __syncthreads();
+
+    int half_r = rope_dim >> 1;
+    if (tid < half_r) {
+        const double two_pi     = 6.283185307179586476925286766559;
+        const double inv_two_pi = 0.15915494309189533576888376337251;
+        // Exact Qwen3-VL Interleaved M-RoPE (sections = [11, 11, 10], sum = 32):
+        //   tid % 3 == 0 (11 dims) -> T, tid % 3 == 1 (11 dims) -> H, tid % 3 == 2 (10 dims) -> W
+        int axis = tid % 3;
+        double p = (double)pos_thw[m * 3 + axis];
+        double inv_freq = pow((double)freq_base, -((double)(2 * tid) / (double)rope_dim));
+        if (yarn_scale > 1.0f) {
+            double log_base = log((double)freq_base);
+            double low  = ((double)rope_dim * log((double)yarn_orig_ctx / (32.0 * two_pi))) / (2.0 * log_base);
+            double high = ((double)rope_dim * log((double)yarn_orig_ctx / (1.0  * two_pi))) / (2.0 * log_base);
+            double ramp = ((double)tid - low) / fmax(high - low, 1e-6);
+            ramp = fmin(fmax(ramp, 0.0), 1.0);
+            inv_freq = inv_freq * ((1.0 - ramp) + ramp / (double)yarn_scale);
+        }
+        double theta = p * inv_freq;
+        theta = fma(-nearbyint(theta * inv_two_pi), two_pi, theta);
+        float s_val, c_val;
+        sincosf((float)theta, &s_val, &c_val);
+        float x0 = vec[tid];
+        float x1 = vec[tid + half_r];
+        vec[tid]          = x0 * c_val - x1 * s_val;
+        vec[tid + half_r] = x0 * s_val + x1 * c_val;
+    }
+}
+
 // ---- 10. Q8_0 KV Cache Append & Batched Causal Online-Softmax Attention ----
 __global__ void __launch_bounds__(128)
 qd_q8_kv_append_kernel(
@@ -2291,6 +2363,20 @@ int qd_qk_norm_rope(
     cudaSetDevice(rt->gpu_ids[gpu_slot]);
     qd_qk_norm_rope_kernel<<<M * (n_heads + n_kv_heads), 256, 0, rt->compute_streams[gpu_slot]>>>(
         q, k, q_norm_w, k_norm_w, pos, M, n_heads, n_kv_heads, head_dim, rope_dim, freq_base, eps,
+        g_qd_yarn_scale, g_qd_yarn_orig_ctx
+    );
+    return (int)cudaGetLastError();
+}
+
+int qd_qk_norm_mrope(
+    QdRuntimeHandle* rt, int gpu_slot,
+    float* q, float* k, const float* q_norm_w, const float* k_norm_w,
+    const int32_t* pos_thw, int M, int n_heads, int n_kv_heads, int head_dim,
+    int rope_dim, float freq_base, float eps
+) {
+    cudaSetDevice(rt->gpu_ids[gpu_slot]);
+    qd_qk_norm_mrope_kernel<<<M * (n_heads + n_kv_heads), 256, 0, rt->compute_streams[gpu_slot]>>>(
+        q, k, q_norm_w, k_norm_w, pos_thw, M, n_heads, n_kv_heads, head_dim, rope_dim, freq_base, eps,
         g_qd_yarn_scale, g_qd_yarn_orig_ctx
     );
     return (int)cudaGetLastError();

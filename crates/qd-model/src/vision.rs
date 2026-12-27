@@ -93,7 +93,9 @@ fn f32_to_f16_bits(val: f32) -> u16 {
         return sign | (m as u16);
     }
     let round = (mant + 0x1000) >> 13;
-    sign | ((new_exp as u16) << 10) | (round as u16)
+    let exp_mant = ((new_exp as u16) << 10).wrapping_add(round as u16);
+    if exp_mant >= 0x7C00 { return sign | 0x7C00; }
+    sign | exp_mant
 }
 
 #[inline]
@@ -126,9 +128,218 @@ fn read_tensor_f32(arch: &GgufArchive, name: &str) -> Result<Vec<f32>> {
     }
 }
 
-/// Injection-safe multimodal ChatML encoder: emits `<|im_start|>`/`<|im_end|>` ONLY for template boundaries,
-/// encodes all user/system text strictly with `encode_literal()` (preventing role injection & fake `<|image_pad|>`),
-/// and splices real `<|vision_start|>` + `n_merged * <|image_pad|>` + `<|vision_end|>` token IDs!
+/// Encode assistant/tool text preserving ONLY native Qwen3.8 `<think>`, `</think>`,
+/// `<tool_call>`, `</tool_call>`, `<tool_response>`, `</tool_response>` special tokens.
+fn encode_qwen_specials_safe(tokenizer: &BpeTokenizer, text: &str, out: &mut Vec<u32>) {
+    const SPECIALS: &[&str] = &[
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+        "<tool_response>",
+        "</tool_response>",
+    ];
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut best: Option<(usize, &str, u32)> = None;
+        for &sp in SPECIALS {
+            if let Some(&id) = tokenizer.token_to_id.get(sp) {
+                if let Some(pos) = rest.find(sp) {
+                    if best.map(|(bp, _, _)| pos < bp).unwrap_or(true) {
+                        best = Some((pos, sp, id));
+                    }
+                }
+            }
+        }
+        match best {
+            Some((pos, sp, id)) => {
+                if pos > 0 {
+                    out.extend(tokenizer.encode_literal(&rest[..pos]));
+                }
+                out.push(id);
+                rest = &rest[pos + sp.len()..];
+            }
+            None => {
+                out.extend(tokenizer.encode_literal(rest));
+                break;
+            }
+        }
+    }
+}
+
+/// Injection-safe multimodal ChatML encoder with exact Qwen3.8 `<think>` prefix control AND
+/// exact Qwen3-VL 3D Interleaved M-RoPE (`[T, H, W]`) position coordinates!
+/// Returns `(tokens, image_embeds, mrope_pos_thw, mrope_pos_delta)`.
+pub fn encode_multimodal_chat_mrope(
+    tokenizer: &BpeTokenizer,
+    cfg: &Qwen4ExpConfig,
+    rt: &CudaRuntime,
+    vision: Option<&Qwen3VlVisionEncoder>,
+    msgs: &[(String, String)],
+    images: &[RgbImage],
+    enable_thinking: bool,
+) -> Result<(Vec<u32>, Option<Vec<f32>>, Option<Vec<[i32; 3]>>, i32)> {
+    let has_images = !images.is_empty();
+    let vis = if has_images {
+        Some(vision.ok_or_else(|| QdError::Format("Vision encoder (mmproj) not loaded".into()))?)
+    } else {
+        None
+    };
+    let vis_start_id = tokenizer.token_to_id.get("<|vision_start|>").copied().unwrap_or(248053);
+    let vis_end_id   = tokenizer.token_to_id.get("<|vision_end|>").copied().unwrap_or(248054);
+    let img_pad_id   = tokenizer.token_to_id.get("<|image_pad|>").copied().unwrap_or(cfg.ple_image_token_id);
+    let im_start_id  = tokenizer.im_start_id;
+    let im_end_id    = tokenizer.im_end_id;
+
+    let mut tokens: Vec<u32> = Vec::new();
+    let mut pos_thw: Vec<[i32; 3]> = Vec::new();
+    let mut cur_p: i32 = 0;
+    let mut flat_embeds: Vec<f32> = Vec::new();
+    let mut img_idx = 0usize;
+
+    let push_text_toks = |toks: &mut Vec<u32>, pthw: &mut Vec<[i32; 3]>, cp: &mut i32, ids: &[u32]| {
+        for &id in ids {
+            toks.push(id);
+            if has_images {
+                pthw.push([*cp, *cp, *cp]);
+            }
+            *cp += 1;
+        }
+    };
+    let push_one = |toks: &mut Vec<u32>, pthw: &mut Vec<[i32; 3]>, cp: &mut i32, id: u32| {
+        toks.push(id);
+        if has_images {
+            pthw.push([*cp, *cp, *cp]);
+        }
+        *cp += 1;
+    };
+
+    let push_image = |toks: &mut Vec<u32>, pthw: &mut Vec<[i32; 3]>, cp: &mut i32, embeds: &mut Vec<f32>, img: &RgbImage| -> Result<()> {
+        let v = vis.unwrap();
+        let (emb, n_merged, mh, mw) = v.encode_image_grid(rt, img)?;
+        push_one(toks, pthw, cp, vis_start_id);
+        let base_p = *cp;
+        for my in 0..mh {
+            for mx in 0..mw {
+                toks.push(img_pad_id);
+                pthw.push([base_p, base_p + my as i32, base_p + mx as i32]);
+            }
+        }
+        debug_assert_eq!(mh * mw, n_merged);
+        *cp = base_p + (mh.max(mw) as i32);
+        push_one(toks, pthw, cp, vis_end_id);
+        embeds.extend_from_slice(&emb);
+        Ok(())
+    };
+
+    let n_msgs = msgs.len();
+    for (mi, (role, content)) in msgs.iter().enumerate() {
+        if role == "tool" {
+            let prev_is_tool = mi > 0 && msgs[mi - 1].0 == "tool";
+            let next_is_tool = mi + 1 < n_msgs && msgs[mi + 1].0 == "tool";
+            if !prev_is_tool {
+                if let Some(id) = im_start_id {
+                    push_one(&mut tokens, &mut pos_thw, &mut cur_p, id);
+                } else {
+                    let ids = tokenizer.encode("<|im_start|>");
+                    push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &ids);
+                }
+                let r_ids = tokenizer.encode_literal("user");
+                push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &r_ids);
+            }
+            let mut body_ids = Vec::new();
+            encode_qwen_specials_safe(tokenizer, &format!("\n<tool_response>\n{}\n</tool_response>", content), &mut body_ids);
+            push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &body_ids);
+            if !next_is_tool {
+                if let Some(id) = im_end_id {
+                    push_one(&mut tokens, &mut pos_thw, &mut cur_p, id);
+                } else {
+                    let ids = tokenizer.encode("<|im_end|>");
+                    push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &ids);
+                }
+                let nl_ids = tokenizer.encode_literal("\n");
+                push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &nl_ids);
+            }
+            continue;
+        }
+
+        if let Some(id) = im_start_id {
+            push_one(&mut tokens, &mut pos_thw, &mut cur_p, id);
+        } else {
+            let ids = tokenizer.encode("<|im_start|>");
+            push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &ids);
+        }
+        let r_ids = tokenizer.encode_literal(role);
+        push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &r_ids);
+        let nl_ids = tokenizer.encode_literal("\n");
+        push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &nl_ids);
+
+        if role == "assistant" || role == "system" {
+            let mut a_ids = Vec::new();
+            encode_qwen_specials_safe(tokenizer, content, &mut a_ids);
+            push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &a_ids);
+        } else {
+            let parts: Vec<&str> = content.split(IMAGE_PLACEHOLDER).collect();
+            for (pi, seg) in parts.iter().enumerate() {
+                if !seg.is_empty() {
+                    let seg_ids = tokenizer.encode_literal(seg);
+                    push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &seg_ids);
+                }
+                if pi + 1 < parts.len() && img_idx < images.len() {
+                    push_image(&mut tokens, &mut pos_thw, &mut cur_p, &mut flat_embeds, &images[img_idx])?;
+                    img_idx += 1;
+                }
+            }
+        }
+        if let Some(id) = im_end_id {
+            push_one(&mut tokens, &mut pos_thw, &mut cur_p, id);
+        } else {
+            let ids = tokenizer.encode("<|im_end|>");
+            push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &ids);
+        }
+        push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &nl_ids);
+    }
+
+    // If caller didn't put explicit placeholders in text, append any remaining images before assistant turn
+    while img_idx < images.len() {
+        push_image(&mut tokens, &mut pos_thw, &mut cur_p, &mut flat_embeds, &images[img_idx])?;
+        img_idx += 1;
+    }
+
+    // Exact Swift-1.5-Qwen3.8-Flash-Next GGUF generation prompt:
+    //   enable_thinking == true  -> `<|im_start|>assistant\n<think>\n`
+    //   enable_thinking == false -> `<|im_start|>assistant\n<think>\n\n</think>\n\n`
+    if let Some(id) = im_start_id {
+        push_one(&mut tokens, &mut pos_thw, &mut cur_p, id);
+    } else {
+        let ids = tokenizer.encode("<|im_start|>");
+        push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &ids);
+    }
+    let asst_ids = tokenizer.encode_literal("assistant\n");
+    push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &asst_ids);
+    if let (Some(ts), Some(te)) = (tokenizer.think_start_id, tokenizer.think_end_id) {
+        if enable_thinking {
+            push_one(&mut tokens, &mut pos_thw, &mut cur_p, ts);
+            let nl = tokenizer.encode_literal("\n");
+            push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &nl);
+        } else {
+            push_one(&mut tokens, &mut pos_thw, &mut cur_p, ts);
+            let nl2 = tokenizer.encode_literal("\n\n");
+            push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &nl2);
+            push_one(&mut tokens, &mut pos_thw, &mut cur_p, te);
+            push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &nl2);
+        }
+    }
+
+    if has_images {
+        let delta = cur_p - (tokens.len() as i32);
+        Ok((tokens, Some(flat_embeds), Some(pos_thw), delta))
+    } else {
+        Ok((tokens, None, None, 0))
+    }
+}
+
+/// Backward-compatible wrapper (default `enable_thinking = true`, discards M-RoPE coordinates).
 pub fn encode_multimodal_chat(
     tokenizer: &BpeTokenizer,
     cfg: &Qwen4ExpConfig,
@@ -137,62 +348,8 @@ pub fn encode_multimodal_chat(
     msgs: &[(String, String)],
     images: &[RgbImage],
 ) -> Result<(Vec<u32>, Option<Vec<f32>>)> {
-    if images.is_empty() {
-        return Ok((tokenizer.encode_chat(msgs, true), None));
-    }
-    let vis = vision.ok_or_else(|| QdError::Format("Vision encoder (mmproj) not loaded".into()))?;
-    let vis_start_id = tokenizer.token_to_id.get("<|vision_start|>").copied().unwrap_or(248053);
-    let vis_end_id   = tokenizer.token_to_id.get("<|vision_end|>").copied().unwrap_or(248054);
-    let img_pad_id   = tokenizer.token_to_id.get("<|image_pad|>").copied().unwrap_or(cfg.ple_image_token_id);
-
-    let mut tokens = Vec::new();
-    let mut flat_embeds = Vec::new();
-    let mut img_idx = 0usize;
-    for (role, content) in msgs {
-        if let Some(id) = tokenizer.im_start_id {
-            tokens.push(id);
-        } else {
-            tokens.extend(tokenizer.encode("<|im_start|>"));
-        }
-        tokens.extend(tokenizer.encode_literal(role));
-        tokens.extend(tokenizer.encode_literal("\n"));
-        let parts: Vec<&str> = content.split(IMAGE_PLACEHOLDER).collect();
-        for (pi, seg) in parts.iter().enumerate() {
-            if !seg.is_empty() {
-                tokens.extend(tokenizer.encode_literal(seg));
-            }
-            if pi + 1 < parts.len() && img_idx < images.len() {
-                let (emb, n_merged) = vis.encode_image(rt, &images[img_idx])?;
-                tokens.push(vis_start_id);
-                tokens.resize(tokens.len() + n_merged, img_pad_id);
-                tokens.push(vis_end_id);
-                flat_embeds.extend_from_slice(&emb);
-                img_idx += 1;
-            }
-        }
-        if let Some(id) = tokenizer.im_end_id {
-            tokens.push(id);
-        } else {
-            tokens.extend(tokenizer.encode("<|im_end|>"));
-        }
-        tokens.extend(tokenizer.encode_literal("\n"));
-    }
-    // If caller didn't put explicit placeholders in text, append any remaining images before assistant turn
-    while img_idx < images.len() {
-        let (emb, n_merged) = vis.encode_image(rt, &images[img_idx])?;
-        tokens.push(vis_start_id);
-        tokens.resize(tokens.len() + n_merged, img_pad_id);
-        tokens.push(vis_end_id);
-        flat_embeds.extend_from_slice(&emb);
-        img_idx += 1;
-    }
-    if let Some(id) = tokenizer.im_start_id {
-        tokens.push(id);
-    } else {
-        tokens.extend(tokenizer.encode("<|im_start|>"));
-    }
-    tokens.extend(tokenizer.encode_literal("assistant\n"));
-    Ok((tokens, Some(flat_embeds)))
+    let (toks, embeds, _, _) = encode_multimodal_chat_mrope(tokenizer, cfg, rt, vision, msgs, images, true)?;
+    Ok((toks, embeds))
 }
 
 impl Qwen3VlVisionEncoder {
@@ -371,6 +528,13 @@ impl Qwen3VlVisionEncoder {
 
     /// Encode an `RgbImage` into `(flat_embeddings [n_merged * 2560], n_merged_tokens)` on Volta HMMA.884!
     pub fn encode_image(&self, rt: &CudaRuntime, img: &RgbImage) -> Result<(Vec<f32>, usize)> {
+        let (out, n_merged, _, _) = self.encode_image_grid(rt, img)?;
+        Ok((out, n_merged))
+    }
+
+    /// Encode an `RgbImage` returning `(flat_embeddings [n_merged * 2560], n_merged_tokens, merged_h, merged_w)`
+    /// for exact Qwen3-VL 3D Interleaved M-RoPE coordinate generation!
+    pub fn encode_image_grid(&self, rt: &CudaRuntime, img: &RgbImage) -> Result<(Vec<f32>, usize, usize, usize)> {
         let t0 = Instant::now();
         let align = self.patch_size * self.merge_size; // 32
         let rs = img.resize_smart(align, self.image_size);
@@ -478,19 +642,19 @@ impl Qwen3VlVisionEncoder {
             rt.vit_linear_fused_fp16_f32(g, blk.dn_w, blk.dn_b, self.d_ffn, self.d_ln, self.d_x, false, n_pos, self.dim, self.ffn)?;
         }
 
-        // 3. Post-LayerNorm + 2x2 Spatial Merger MLP (`mm.0` fused Bias+GELU -> `mm.2` -> `[n_merged, 2560]`)
+        // 3. Post-LayerNorm + 2x2 Spatial Merger MLP (`mm.0` fused Bias+exact erf-GELU -> `mm.2` -> `[n_merged, 2560]`)
         rt.vit_layernorm_f32(g, self.d_x, self.post_ln_w, self.post_ln_b, self.d_ln, n_pos, self.dim, self.eps)?;
         let merge_dim = self.dim * merge_sq;
-        rt.vit_linear_fused_fp16_f32(g, self.mm0_w, self.mm0_b, self.d_ln, self.d_mm_mid, std::ptr::null_mut(), true, n_merged, merge_dim, merge_dim)?;
+        rt.vit_linear_fused_erf_fp16_f32(g, self.mm0_w, self.mm0_b, self.d_ln, self.d_mm_mid, std::ptr::null_mut(), true, n_merged, merge_dim, merge_dim)?;
         rt.vit_linear_fp16_f32(g, self.mm2_w, self.mm2_b, self.d_mm_mid, self.d_mm_out, n_merged, self.proj_dim, merge_dim)?;
 
         let mut out = vec![0.0f32; n_merged * self.proj_dim];
         rt.download_f32(g, &mut out, self.d_mm_out)?;
         eprintln!(
-            "[QiangDong v1.0.0 Vision] Encoded {}x{} -> {}x{} ({} patches -> {} visual tokens) in {:.1} ms",
-            img.width, img.height, rs.width, rs.height, n_pos, n_merged,
+            "[QiangDong v1.0.0 Vision] Encoded {}x{} -> {}x{} ({} patches -> {}x{}={} visual tokens) in {:.1} ms",
+            img.width, img.height, rs.width, rs.height, n_pos, mh_cnt, mw_cnt, n_merged,
             t0.elapsed().as_secs_f64() * 1000.0
         );
-        Ok((out, n_merged))
+        Ok((out, n_merged, mh_cnt, mw_cnt))
     }
 }

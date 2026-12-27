@@ -226,6 +226,7 @@ extern "C" {
     fn qd_qsa_apply_sigmoid_gate(rt: *mut QdRuntimeHandle, gpu_slot: c_int, attn_out: *mut f32, gate: *const f32, n: c_int) -> c_int;
     fn qd_set_rope_yarn(scale: f32, orig_ctx: c_int);
     fn qd_qk_norm_rope(rt: *mut QdRuntimeHandle, gpu_slot: c_int, q: *mut f32, k: *mut f32, q_norm_w: *const f32, k_norm_w: *const f32, pos: *const i32, m: c_int, n_heads: c_int, n_kv_heads: c_int, head_dim: c_int, rope_dim: c_int, freq_base: f32, eps: f32) -> c_int;
+    fn qd_qk_norm_mrope(rt: *mut QdRuntimeHandle, gpu_slot: c_int, q: *mut f32, k: *mut f32, q_norm_w: *const f32, k_norm_w: *const f32, pos_thw: *const i32, m: c_int, n_heads: c_int, n_kv_heads: c_int, head_dim: c_int, rope_dim: c_int, freq_base: f32, eps: f32) -> c_int;
     fn qd_q8_kv_append(rt: *mut QdRuntimeHandle, gpu_slot: c_int, k_in: *const f32, v_in: *const f32, k_cache_q8: *mut c_void, v_cache_q8: *mut c_void, pos: *const i32, m: c_int, n_kv_heads: c_int, head_dim: c_int) -> c_int;
     fn qd_qsa_causal_attn(rt: *mut QdRuntimeHandle, gpu_slot: c_int, q: *const f32, k_cache_q8: *const c_void, v_cache_q8: *const c_void, out: *mut f32, m: c_int, start_pos: c_int, n_heads: c_int, n_kv_heads: c_int, head_dim: c_int) -> c_int;
     fn qd_moe_router_topk(rt: *mut QdRuntimeHandle, gpu_slot: c_int, router_logits: *const f32, topk_ids: *mut i32, topk_weights: *mut f32, m: c_int, e: c_int, k: c_int) -> c_int;
@@ -936,12 +937,21 @@ impl CudaRuntime {
         { let _ = (scale, orig_ctx); }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn qk_norm_rope(&self, gpu_slot: usize, q: *mut f32, k: *mut f32, qnw: *const f32, knw: *const f32, pos: *const i32, m: usize, nh: usize, nkv: usize, hd: usize, rd: usize, freq_base: f32, eps: f32) -> Result<()> {
         
 #[cfg(feature = "cuda_linked")]
         { ck(unsafe { qd_qk_norm_rope(self.handle, gpu_slot as c_int, q, k, qnw, knw, pos, m as c_int, nh as c_int, nkv as c_int, hd as c_int, rd as c_int, freq_base, eps) }, "qd_qk_norm_rope") }
         #[cfg(not(feature = "cuda_linked"))]
         { let _ = (gpu_slot, q, k, qnw, knw, pos, m, nh, nkv, hd, rd, freq_base, eps); Err(QdError::Cuda(-1, "No CUDA".into())) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_mrope(&self, gpu_slot: usize, q: *mut f32, k: *mut f32, qnw: *const f32, knw: *const f32, pos_thw: *const i32, m: usize, nh: usize, nkv: usize, hd: usize, rd: usize, freq_base: f32, eps: f32) -> Result<()> {
+        #[cfg(feature = "cuda_linked")]
+        { ck(unsafe { qd_qk_norm_mrope(self.handle, gpu_slot as c_int, q, k, qnw, knw, pos_thw, m as c_int, nh as c_int, nkv as c_int, hd as c_int, rd as c_int, freq_base, eps) }, "qd_qk_norm_mrope") }
+        #[cfg(not(feature = "cuda_linked"))]
+        { let _ = (gpu_slot, q, k, qnw, knw, pos_thw, m, nh, nkv, hd, rd, freq_base, eps); Err(QdError::Cuda(-1, "No CUDA".into())) }
     }
 
     #[allow(clippy::too_many_arguments)]

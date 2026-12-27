@@ -335,7 +335,7 @@ fn handle_conn(mut stream: TcpStream, h: Arc<ServerHandle>) -> std::io::Result<(
         ("GET", "/health") => {
             let cv = f32::from_bits(h.cv_scale_bits.load(Ordering::Relaxed));
             let resp = format!(
-                r#"{{"status":"ok","engine":"QiangDong","version":"12.0.0","model":{},"max_slots":{},"max_ctx":{},"slot_concurrent_limit":{},"vision_enabled":{},"split_layer":{},"mtp_k":{},"hot_expert_pct":{:.1},"control_vector_scale":{:.2}}}"#,
+                r#"{{"status":"ok","engine":"QiangDong-v1.0.0","version":"1.0.0","model":{},"max_slots":{},"max_ctx":{},"slot_concurrent_limit":{},"vision_enabled":{},"split_layer":{},"mtp_k":{},"hot_expert_pct":{:.1},"control_vector_scale":{:.2}}}"#,
                 JsonValue::String(h.model_name.clone()).to_json_string(),
                 h.max_slots, h.max_ctx, h.slot_concurrent_limit,
                 h.vision_enabled, h.split_layer, h.batch_spec_k, h.hot_expert_pct, cv
@@ -514,6 +514,144 @@ fn resolve_dual_model_cv(req_model: Option<&str>, base_model: &str, live_cv: f32
     }
 }
 
+/// Render exact Swift-1.5-Qwen3.8-Flash-Next GGUF `# Tools` system prompt block.
+fn qwen_render_tools_block(tools_json: &[String]) -> String {
+    if tools_json.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("# Tools\n\nYou have access to the following functions:\n\n<tools>");
+    for t in tools_json {
+        s.push('\n');
+        s.push_str(t);
+    }
+    s.push_str(
+        "\n</tools>\n\n\
+         If you choose to call a function ONLY reply in the following format with NO suffix:\n\n\
+         <tool_call>\n\
+         <function=example_function_name>\n\
+         <parameter=example_parameter_1>\n\
+         value_1\n\
+         </parameter>\n\
+         <parameter=example_parameter_2>\n\
+         This is the value for the second parameter\n\
+         that can span\n\
+         multiple lines\n\
+         </parameter>\n\
+         </function>\n\
+         </tool_call>\n\n\
+         <IMPORTANT>\n\
+         Reminder:\n\
+         - Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n\
+         - Required parameters MUST be specified\n\
+         - You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n\
+         - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n\
+         </IMPORTANT>",
+    );
+    s
+}
+
+/// Separate Qwen3.8 `<think>...</think>` reasoning from final answer content.
+/// When `starts_in_think == true`, the prompt already appended `<think>\n`, so output begins inside reasoning!
+fn qwen_split_thinking(raw: &str, starts_in_think: bool) -> (Option<String>, String) {
+    if starts_in_think {
+        let stripped = raw.strip_prefix("<think>").unwrap_or(raw);
+        if let Some(end_idx) = stripped.find("</think>") {
+            let r = stripped[..end_idx].trim().to_string();
+            let c = stripped[end_idx + 8..].trim_start_matches(['\r', '\n']).to_string();
+            return (if r.is_empty() { None } else { Some(r) }, c);
+        }
+        let r = stripped.trim().to_string();
+        return (if r.is_empty() { None } else { Some(r) }, String::new());
+    }
+    if let Some(start_idx) = raw.find("<think>") {
+        let after = &raw[start_idx + 7..];
+        if let Some(end_idx) = after.find("</think>") {
+            let r = after[..end_idx].trim().to_string();
+            let mut c = String::new();
+            c.push_str(raw[..start_idx].trim_end());
+            let tail = after[end_idx + 8..].trim_start_matches(['\r', '\n']);
+            if !c.is_empty() && !tail.is_empty() { c.push('\n'); }
+            c.push_str(tail);
+            return (if r.is_empty() { None } else { Some(r) }, c);
+        }
+    }
+    (None, raw.to_string())
+}
+
+/// Parse Qwen3.8 native `<tool_call><function=name><parameter=k>v</parameter></function></tool_call>`
+/// (and JSON fallback `<tool_call>{"name":...,"arguments":...}</tool_call>`) into OpenAI `tool_calls`.
+fn qwen_parse_tool_calls(text: &str, allowed_tools: &[String]) -> (String, Vec<JsonValue>) {
+    if allowed_tools.is_empty() || !text.contains("<tool_call>") {
+        return (text.to_string(), Vec::new());
+    }
+    let mut calls: Vec<JsonValue> = Vec::new();
+    let mut visible = String::new();
+    let mut rest = text;
+    let mut call_idx = 0usize;
+    while let Some(s_pos) = rest.find("<tool_call>") {
+        visible.push_str(&rest[..s_pos]);
+        let after = &rest[s_pos + 11..];
+        let Some(e_pos) = after.find("</tool_call>") else {
+            visible.push_str(&rest[s_pos..]);
+            rest = "";
+            break;
+        };
+        let block = after[..e_pos].trim();
+        rest = &after[e_pos + 12..];
+
+        let mut parsed_one: Option<(String, String)> = None;
+        if let Some(fn_s) = block.find("<function=") {
+            let fn_after = &block[fn_s + 10..];
+            if let Some(gt) = fn_after.find('>') {
+                let fn_name = fn_after[..gt].trim().to_string();
+                let fn_body = fn_after[gt + 1..]
+                    .split("</function>")
+                    .next()
+                    .unwrap_or("");
+                let mut args_map = BTreeMap::new();
+                let mut pre = fn_body;
+                while let Some(ps) = pre.find("<parameter=") {
+                    let pa = &pre[ps + 11..];
+                    let Some(pgt) = pa.find('>') else { break; };
+                    let pname = pa[..pgt].trim().to_string();
+                    let pbody = &pa[pgt + 1..];
+                    let Some(pe) = pbody.find("</parameter>") else { break; };
+                    let raw_val = pbody[..pe].trim();
+                    let jv = JsonValue::parse(raw_val).unwrap_or_else(|_| JsonValue::String(raw_val.to_string()));
+                    args_map.insert(pname, jv);
+                    pre = &pbody[pe + 12..];
+                }
+                parsed_one = Some((fn_name, JsonValue::Object(args_map).to_json_string()));
+            }
+        } else if let Ok(jv) = JsonValue::parse(block) {
+            if let Some(fn_name) = jv.get("name").and_then(|x| x.as_str()) {
+                let args_str = match jv.get("arguments") {
+                    Some(JsonValue::String(s)) => s.clone(),
+                    Some(other) => other.to_json_string(),
+                    None => "{}".to_string(),
+                };
+                parsed_one = Some((fn_name.to_string(), args_str));
+            }
+        }
+
+        if let Some((fn_name, args_json)) = parsed_one {
+            if allowed_tools.iter().any(|a| a == &fn_name) {
+                let mut fn_obj = BTreeMap::new();
+                fn_obj.insert("name".into(), JsonValue::String(fn_name));
+                fn_obj.insert("arguments".into(), JsonValue::String(args_json));
+                let mut tc_obj = BTreeMap::new();
+                tc_obj.insert("id".into(), JsonValue::String(format!("call_qd_{}", call_idx)));
+                tc_obj.insert("type".into(), JsonValue::String("function".into()));
+                tc_obj.insert("function".into(), JsonValue::Object(fn_obj));
+                calls.push(JsonValue::Object(tc_obj));
+                call_idx += 1;
+            }
+        }
+    }
+    visible.push_str(rest);
+    (visible.trim().to_string(), calls)
+}
+
 fn handle_openai_chat(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) -> std::io::Result<()> {
     let Ok(req) = JsonValue::parse(body_str) else {
         return write_json(stream, 400, &json_err("Invalid JSON body"));
@@ -544,29 +682,74 @@ fn handle_openai_chat(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) 
     if let Some(cv) = req.get("control_vector_scale").and_then(|x| x.as_f64()) {
         params.control_vector_scale = Some(cv as f32);
     }
-    if let Some(tb) = req.get("thinking_budget").and_then(|x| x.as_u64()) {
-        params.thinking_budget = clamp_thinking_budget(tb as usize, params.max_tokens);
-    }
-    // Skip JSON `null` alias on chat_template_kwargs.enable_thinking
-    let enable_thinking = req
-        .get("chat_template_kwargs")
-        .and_then(|kw| kw.get("enable_thinking"))
-        .and_then(|x| x.as_bool())
-        .or_else(|| req.get("enable_thinking").and_then(|x| x.as_bool()));
-    if enable_thinking == Some(false) {
-        params.thinking_budget = 1;
+
+    let effort_str = req
+        .get("reasoning_effort")
+        .and_then(|v| v.as_str())
+        .or_else(|| req.get("chat_template_kwargs").and_then(|kw| kw.get("reasoning_effort")).and_then(|v| v.as_str()))
+        .unwrap_or("medium")
+        .trim()
+        .to_ascii_lowercase();
+    let enable_thinking = hy41_resolve_enable_thinking(&req);
+    let explicit_tb = req
+        .get("thinking_budget")
+        .and_then(|x| x.as_u64())
+        .or_else(|| req.get("chat_template_kwargs").and_then(|kw| kw.get("thinking_budget")).and_then(|x| x.as_u64()))
+        .or_else(|| req.get("thinking").and_then(|th| th.get("budget_tokens")).and_then(|x| x.as_u64()))
+        .unwrap_or(0) as usize;
+    if !enable_thinking {
+        params.thinking_budget = 0;
+    } else {
+        params.thinking_budget = resolve_hy41_thinking_budget_ex(explicit_tb, params.max_tokens, &effort_str, false);
     }
     params.stop_strings = parse_stop_strings(req.get("stop"));
 
-    let mut msgs = Vec::new();
+    let (tools_json, tool_hint) = extract_openai_tools_json(&req);
+    let has_tools = !tools_json.is_empty();
+    let allowed_tools = extract_tool_names_from_json(&tools_json);
+
+    let mut msgs: Vec<(String, String)> = Vec::new();
     let mut raw_images = Vec::new();
     if let Some(arr) = req.get("messages").and_then(|x| x.as_array()) {
         for item in arr {
             let role = item.get("role").and_then(|x| x.as_str()).unwrap_or("user").to_string();
-            let content = match parse_content_multimodal(item.get("content"), &mut raw_images) {
+            let mut content = match parse_content_multimodal(item.get("content"), &mut raw_images) {
                 Ok(c) => c,
                 Err(e) => return write_json(stream, 400, &json_err(&e)),
             };
+            if role == "assistant" {
+                let rc = item.get("reasoning_content").and_then(|x| x.as_str()).unwrap_or("").trim();
+                let mut formatted = if !rc.is_empty() {
+                    format!("<think>\n{}\n</think>\n\n{}", rc, content)
+                } else {
+                    content
+                };
+                if let Some(tc_arr) = item.get("tool_calls").and_then(|x| x.as_array()) {
+                    for tc in tc_arr {
+                        let fobj = tc.get("function").unwrap_or(tc);
+                        let fname = fobj.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                        if fname.is_empty() { continue; }
+                        if !formatted.trim().is_empty() { formatted.push_str("\n\n"); }
+                        formatted.push_str(&format!("<tool_call>\n<function={}>\n", fname));
+                        let args_val = match fobj.get("arguments") {
+                            Some(JsonValue::String(s)) => JsonValue::parse(s).ok(),
+                            Some(v) => Some(v.clone()),
+                            None => None,
+                        };
+                        if let Some(JsonValue::Object(map)) = args_val {
+                            for (k, v) in map {
+                                let vs = match v {
+                                    JsonValue::String(s) => s,
+                                    other => other.to_json_string(),
+                                };
+                                formatted.push_str(&format!("<parameter={}>\n{}\n</parameter>\n", k, vs));
+                            }
+                        }
+                        formatted.push_str("</function>\n</tool_call>");
+                    }
+                }
+                content = formatted;
+            }
             msgs.push((role, content));
         }
     }
@@ -574,10 +757,60 @@ fn handle_openai_chat(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) 
         return write_json(stream, 400, &json_err("messages must be a non-empty array"));
     }
 
+    // Instant fast-400 reject on multi-MB over-context text prompts (avoids multi-second BPE)
+    let total_text_bytes: usize = msgs.iter().map(|(_, c)| c.len()).sum();
+    if raw_images.is_empty() && total_text_bytes > h.max_ctx.saturating_mul(48) {
+        let est_toks = (total_text_bytes / 4).max(h.max_ctx + 1);
+        return write_json(
+            stream,
+            400,
+            &json_err(&format!(
+                "Prompt length ~{} tokens ({} bytes) exceeds context limit {}",
+                est_toks, total_text_bytes, h.max_ctx
+            )),
+        );
+    }
+
+    // Inject Qwen3.8 official reasoning_effort instruction & # Tools system prompt when requested
+    let mut sys_prefix = String::new();
+    if enable_thinking {
+        if effort_str == "low" {
+            sys_prefix.push_str("Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.");
+        } else if effort_str == "xhigh" {
+            sys_prefix.push_str("Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.");
+        }
+    }
+    if has_tools {
+        if !sys_prefix.is_empty() { sys_prefix.push_str("\n\n"); }
+        sys_prefix.push_str(&qwen_render_tools_block(&tools_json));
+        if let Some(hint) = tool_hint {
+            sys_prefix.push_str("\n\n");
+            sys_prefix.push_str(&hint);
+        }
+    }
+    if !sys_prefix.is_empty() {
+        if msgs.first().map(|(r, _)| r.as_str()) == Some("system") {
+            let old = msgs[0].1.trim().to_string();
+            msgs[0].1 = if old.is_empty() { sys_prefix } else { format!("{}\n\n{}", sys_prefix, old) };
+        } else {
+            msgs.insert(0, ("system".into(), sys_prefix));
+        }
+    }
+
     let _guard = ActiveReqGuard::enter(&h.metrics);
     let req_max_tokens = params.max_tokens;
     let (tx, rx) = mpsc::channel();
-    if h.req_tx.send(BatchRequest { prompt_tokens: Vec::new(), chat_messages: Some(msgs), raw_images, image_embeds: None, params, reply_tx: tx }).is_err() {
+    if h.req_tx.send(BatchRequest {
+        prompt_tokens: Vec::new(),
+        chat_messages: Some(msgs),
+        raw_images,
+        image_embeds: None,
+        enable_thinking,
+        mrope_pos_thw: None,
+        mrope_pos_delta: 0,
+        params,
+        reply_tx: tx,
+    }).is_err() {
         h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
         return write_json(stream, 503, &json_err("Scheduler unavailable"));
     }
@@ -605,28 +838,66 @@ fn handle_openai_chat(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) 
         stream.write_all(hdr.as_bytes())?;
         stream.flush()?;
 
+        let mut in_think = enable_thinking;
+        let mut trim_after_think = false;
+        let mut pending_buf = String::new();
+        let emit_delta = |st: &mut TcpStream, field: &str, txt: &str| -> bool {
+            if txt.is_empty() { return true; }
+            let mut delta = BTreeMap::new();
+            delta.insert(field.into(), JsonValue::String(txt.to_string()));
+            let mut choice = BTreeMap::new();
+            choice.insert("index".into(), JsonValue::Number(0.0));
+            choice.insert("delta".into(), JsonValue::Object(delta));
+            choice.insert("finish_reason".into(), JsonValue::Null);
+            let mut root = BTreeMap::new();
+            root.insert("id".into(), JsonValue::String(req_id.clone()));
+            root.insert("object".into(), JsonValue::String("chat.completion.chunk".into()));
+            root.insert("created".into(), JsonValue::Number(now as f64));
+            root.insert("model".into(), JsonValue::String(resp_model.clone()));
+            root.insert("choices".into(), JsonValue::Array(vec![JsonValue::Object(choice)]));
+            let line = format!("data: {}\n\n", JsonValue::Object(root).to_json_string());
+            st.write_all(line.as_bytes()).is_ok() && st.flush().is_ok()
+        };
+
         for ev in std::iter::once(first_ev).chain(rx.into_iter()) {
             match ev {
                 BatchStreamEvent::Admitted => {}
                 BatchStreamEvent::Token(chunk) => {
-                    let mut delta = BTreeMap::new();
-                    delta.insert("content".into(), JsonValue::String(chunk));
-                    let mut choice = BTreeMap::new();
-                    choice.insert("index".into(), JsonValue::Number(0.0));
-                    choice.insert("delta".into(), JsonValue::Object(delta));
-                    choice.insert("finish_reason".into(), JsonValue::Null);
-                    let mut root = BTreeMap::new();
-                    root.insert("id".into(), JsonValue::String(req_id.clone()));
-                    root.insert("object".into(), JsonValue::String("chat.completion.chunk".into()));
-                    root.insert("created".into(), JsonValue::Number(now as f64));
-                    root.insert("model".into(), JsonValue::String(resp_model.clone()));
-                    root.insert("choices".into(), JsonValue::Array(vec![JsonValue::Object(choice)]));
-                    let line = format!("data: {}\n\n", JsonValue::Object(root).to_json_string());
-                    if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
-                        return Ok(());
+                    if in_think {
+                        pending_buf.push_str(&chunk);
+                        if let Some(end_idx) = pending_buf.find("</think>") {
+                            let r_part = pending_buf[..end_idx].to_string();
+                            let c_part = pending_buf[end_idx + 8..].trim_start_matches(['\r', '\n']).to_string();
+                            pending_buf.clear();
+                            in_think = false;
+                            trim_after_think = c_part.is_empty();
+                            if !emit_delta(stream, "reasoning_content", &r_part) { return Ok(()); }
+                            if !emit_delta(stream, "content", &c_part) { return Ok(()); }
+                        } else if pending_buf.len() > 8 {
+                            let mut cut = pending_buf.len() - 8;
+                            while cut > 0 && !pending_buf.is_char_boundary(cut) { cut -= 1; }
+                            if cut > 0 {
+                                let flush_r: String = pending_buf.drain(..cut).collect();
+                                if !emit_delta(stream, "reasoning_content", &flush_r) { return Ok(()); }
+                            }
+                        }
+                    } else {
+                        let out = if trim_after_think {
+                            let trimmed = chunk.trim_start_matches(['\r', '\n']);
+                            if !trimmed.is_empty() { trim_after_think = false; }
+                            trimmed
+                        } else {
+                            chunk.as_str()
+                        };
+                        if !emit_delta(stream, "content", out) { return Ok(()); }
                     }
                 }
                 BatchStreamEvent::Done(st) => {
+                    if !pending_buf.is_empty() {
+                        let field = if in_think { "reasoning_content" } else { "content" };
+                        let _ = emit_delta(stream, field, &pending_buf);
+                        pending_buf.clear();
+                    }
                     h.metrics.prompt_tokens_total.fetch_add(st.prompt_tokens as u64, Ordering::Relaxed);
                     h.metrics.generation_tokens_total.fetch_add(st.generated_tokens as u64, Ordering::Relaxed);
                     let reason = if st.generated_tokens >= req_max_tokens { "length" } else { "stop" };
@@ -683,10 +954,28 @@ fn handle_openai_chat(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) 
                 }
             }
         }
-        let reason = if gen_toks >= req_max_tokens { "length" } else { "stop" };
+        let (reasoning_opt, raw_content) = qwen_split_thinking(&full_text, enable_thinking);
+        let (clean_content, tool_calls) = qwen_parse_tool_calls(&raw_content, &allowed_tools);
+        let reason = if !tool_calls.is_empty() {
+            "tool_calls"
+        } else if gen_toks >= req_max_tokens {
+            "length"
+        } else {
+            "stop"
+        };
         let mut msg = BTreeMap::new();
         msg.insert("role".into(), JsonValue::String("assistant".into()));
-        msg.insert("content".into(), JsonValue::String(full_text));
+        if !tool_calls.is_empty() && clean_content.is_empty() {
+            msg.insert("content".into(), JsonValue::Null);
+        } else {
+            msg.insert("content".into(), JsonValue::String(clean_content));
+        }
+        if let Some(rc) = reasoning_opt {
+            msg.insert("reasoning_content".into(), JsonValue::String(rc));
+        }
+        if !tool_calls.is_empty() {
+            msg.insert("tool_calls".into(), JsonValue::Array(tool_calls));
+        }
         let mut choice = BTreeMap::new();
         choice.insert("index".into(), JsonValue::Number(0.0));
         choice.insert("message".into(), JsonValue::Object(msg));
@@ -728,11 +1017,11 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &ServerH
         }
         params.max_tokens = m as usize;
     }
-    if let Some(tb) = req.get("thinking").and_then(|th| th.get("budget_tokens")).and_then(|x| x.as_u64()) {
+    let enable_thinking = hy41_resolve_enable_thinking(&req);
+    if !enable_thinking {
+        params.thinking_budget = 0;
+    } else if let Some(tb) = req.get("thinking").and_then(|th| th.get("budget_tokens")).and_then(|x| x.as_u64()) {
         params.thinking_budget = clamp_thinking_budget(tb as usize, params.max_tokens);
-    }
-    if req.get("thinking").and_then(|th| th.get("type")).and_then(|x| x.as_str()) == Some("disabled") {
-        params.thinking_budget = 1;
     }
     params.stop_strings = parse_stop_strings(req.get("stop_sequences"));
 
@@ -769,11 +1058,33 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &ServerH
     if msgs.is_empty() {
         return write_json(stream, 400, &json_err("messages must be a non-empty array"));
     }
+    let total_text_bytes: usize = msgs.iter().map(|(_, c)| c.len()).sum();
+    if raw_images.is_empty() && total_text_bytes > h.max_ctx.saturating_mul(48) {
+        let est_toks = (total_text_bytes / 4).max(h.max_ctx + 1);
+        return write_json(
+            stream,
+            400,
+            &json_err(&format!(
+                "Prompt length ~{} tokens ({} bytes) exceeds context limit {}",
+                est_toks, total_text_bytes, h.max_ctx
+            )),
+        );
+    }
 
     let _guard = ActiveReqGuard::enter(&h.metrics);
     let req_max_tokens = params.max_tokens;
     let (tx, rx) = mpsc::channel();
-    if h.req_tx.send(BatchRequest { prompt_tokens: Vec::new(), chat_messages: Some(msgs), raw_images, image_embeds: None, params, reply_tx: tx }).is_err() {
+    if h.req_tx.send(BatchRequest {
+        prompt_tokens: Vec::new(),
+        chat_messages: Some(msgs),
+        raw_images,
+        image_embeds: None,
+        enable_thinking,
+        mrope_pos_thw: None,
+        mrope_pos_delta: 0,
+        params,
+        reply_tx: tx,
+    }).is_err() {
         h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
         return write_json(stream, 503, &json_err("Scheduler unavailable"));
     }
@@ -869,9 +1180,18 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &ServerH
     }
 
     let stop_reason = if gen_toks >= req_max_tokens { "max_tokens" } else { "end_turn" };
+    let (reasoning_opt, clean_text) = qwen_split_thinking(&full_text, enable_thinking);
+    let mut blocks = Vec::new();
+    if let Some(rc) = reasoning_opt {
+        let mut tblk = BTreeMap::new();
+        tblk.insert("type".into(), JsonValue::String("thinking".into()));
+        tblk.insert("thinking".into(), JsonValue::String(rc));
+        blocks.push(JsonValue::Object(tblk));
+    }
     let mut blk = BTreeMap::new();
     blk.insert("type".into(), JsonValue::String("text".into()));
-    blk.insert("text".into(), JsonValue::String(full_text));
+    blk.insert("text".into(), JsonValue::String(clean_text));
+    blocks.push(JsonValue::Object(blk));
     let mut usage = BTreeMap::new();
     usage.insert("input_tokens".into(), JsonValue::Number(prompt_toks as f64));
     usage.insert("output_tokens".into(), JsonValue::Number(gen_toks as f64));
@@ -880,7 +1200,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &ServerH
     root.insert("type".into(), JsonValue::String("message".into()));
     root.insert("role".into(), JsonValue::String("assistant".into()));
     root.insert("model".into(), JsonValue::String(resp_model));
-    root.insert("content".into(), JsonValue::Array(vec![JsonValue::Object(blk)]));
+    root.insert("content".into(), JsonValue::Array(blocks));
     root.insert("stop_reason".into(), JsonValue::String(stop_reason.into()));
     root.insert("usage".into(), JsonValue::Object(usage));
     write_json(stream, 200, &JsonValue::Object(root).to_json_string())
@@ -2918,5 +3238,25 @@ mod tests {
             resolve_dual_model_cv(None, "qwen", 0.0),
             ("qwen".into(), None)
         );
+    }
+
+    #[test]
+    fn test_qwen_thinking_split_and_xml_tool_calls() {
+        let (r, c) = qwen_split_thinking("step 1\n</think>\n\n391", true);
+        assert_eq!(r.as_deref(), Some("step 1"));
+        assert_eq!(c, "391");
+
+        let (r2, c2) = qwen_split_thinking("Direct answer", false);
+        assert!(r2.is_none());
+        assert_eq!(c2, "Direct answer");
+
+        let raw_tc = "<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>";
+        let allowed = vec!["get_weather".to_string()];
+        let (vis, calls) = qwen_parse_tool_calls(raw_tc, &allowed);
+        assert!(vis.is_empty());
+        assert_eq!(calls.len(), 1);
+        let f = calls[0].get("function").unwrap();
+        assert_eq!(f.get("name").and_then(|x| x.as_str()), Some("get_weather"));
+        assert_eq!(f.get("arguments").and_then(|x| x.as_str()), Some(r#"{"city":"Tokyo"}"#));
     }
 }

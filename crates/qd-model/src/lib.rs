@@ -28,4 +28,6 @@ pub use hy41_vision::{
 pub use image::{decode_base64, RgbImage};
 pub use mtp::MtpDrafter;
 pub use ple::PleNgramTable;
-pub use vision::{encode_multimodal_chat, Qwen3VlVisionEncoder, IMAGE_PLACEHOLDER};
+pub use vision::{
+    encode_multimodal_chat, encode_multimodal_chat_mrope, Qwen3VlVisionEncoder, IMAGE_PLACEHOLDER,
+};

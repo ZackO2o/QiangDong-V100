@@ -74,7 +74,7 @@ impl RgbImage {
                 break;
             }
         }
-        self.resize_bilinear(tw, th)
+        self.resize_bicubic(tw, th)
     }
 
     pub fn resize_bilinear(&self, dst_w: usize, dst_h: usize) -> RgbImage {

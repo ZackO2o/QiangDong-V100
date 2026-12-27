@@ -248,6 +248,12 @@ int qd_qsa_apply_sigmoid_gate(
 
 // QK-Norm + Partial RoPE (with optional YaRN context extension for 512K!)
 void qd_set_rope_yarn(float scale, int orig_ctx);
+int qd_qk_norm_mrope(
+    QdRuntimeHandle* rt, int gpu_slot,
+    float* q, float* k, const float* q_norm_w, const float* k_norm_w,
+    const int32_t* pos_thw, int M, int n_heads, int n_kv_heads, int head_dim,
+    int rope_dim, float freq_base, float eps
+);
 
 int qd_qk_norm_rope(
     QdRuntimeHandle* rt, int gpu_slot,
