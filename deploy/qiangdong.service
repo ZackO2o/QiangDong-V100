@@ -1,0 +1,21 @@
+[Unit]
+Description=QiangDong v1.0.0 — Volta (sm_70) Inference Engine (2x Tesla V100 32GB)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/QiangDong
+ExecStartPre=/opt/QiangDong/scripts/hw_tune_x99.sh
+ExecStart=/opt/QiangDong/target/release/qiangdong serve /data/models/hy41-unbound-iq2m/Hy4.1-flash-Unbound-v1.0-IQ2_M-00001-of-00002.gguf \
+  --bind 0.0.0.0:8080 \
+  --gpus 0,1 \
+  --batch 4 \
+  --ctx 131072
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+[package]
+name = "qd-model"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+qd-core = { path = "../qd-core" }
+qd-io = { path = "../qd-io" }
+qd-tokenizer = { path = "../qd-tokenizer" }
+qd-kernels = { path = "../qd-kernels" }
+qd-spec = { path = "../qd-spec" }

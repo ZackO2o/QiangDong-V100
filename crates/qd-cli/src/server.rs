@@ -1,0 +1,2676 @@
+//! Zero-Crate RFC 9112 Hardened HTTP/1.1 + SSE Continuous-Batching Server for QiangDong v1.0.0
+//! Supports 8+ simultaneous concurrent users via 2-Stage Layer Split + 2-Group Dual-V100 Pipelining!
+//! Endpoints:
+//! - POST /v1/chat/completions   (OpenAI SSE + non-stream, stop, include_usage, thinking_budget/enable_thinking, Vision)
+//! - POST /v1/messages           (Anthropic Messages API SSE + non-stream, array system, stop_sequences, Vision)
+//! - GET  /v1/models
+//! - GET  /health
+//! - GET  /metrics               (Prometheus text metrics: prompt/generation tokens, active requests, slots, MTP)
+//! - POST /v1/control-vector     (Hot-toggle 47-dim Uncensored Control Vector scale at runtime!)
+
+use qd_core::{JsonValue, SamplingParams};
+use qd_model::{
+    compute_vis_hash, decode_base64, encode_hy41_multimodal_chat_mrope, BatchRequest,
+    BatchStreamEvent, Hy41Engine, PipelineBatchEngine, RgbImage, IMAGE_PLACEHOLDER,
+};
+use qd_tokenizer::{Hy41ChatMessage, Hy41ChatToolCall, StreamUtf8Decoder};
+use qd_spec::{clamp_thinking_budget, resolve_hy41_thinking_budget, GuardAction, ThinkingGuard};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 128 * 1024 * 1024;
+
+struct ServerMetrics {
+    prompt_tokens_total: AtomicU64,
+    generation_tokens_total: AtomicU64,
+    requests_total: AtomicU64,
+    requests_error_total: AtomicU64,
+    active_requests: AtomicU64,
+}
+
+impl ServerMetrics {
+    fn new() -> Self {
+        Self {
+            prompt_tokens_total: AtomicU64::new(0),
+            generation_tokens_total: AtomicU64::new(0),
+            requests_total: AtomicU64::new(0),
+            requests_error_total: AtomicU64::new(0),
+            active_requests: AtomicU64::new(0),
+        }
+    }
+}
+
+struct ActiveReqGuard<'a>(&'a ServerMetrics);
+impl<'a> ActiveReqGuard<'a> {
+    fn enter(m: &'a ServerMetrics) -> Self {
+        m.requests_total.fetch_add(1, Ordering::Relaxed);
+        m.active_requests.fetch_add(1, Ordering::Relaxed);
+        Self(m)
+    }
+}
+impl Drop for ActiveReqGuard<'_> {
+    fn drop(&mut self) {
+        self.0.active_requests.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct ServerHandle {
+    model_name: String,
+    hot_expert_pct: f64,
+    max_slots: usize,
+    max_ctx: usize,
+    slot_concurrent_limit: usize,
+    vision_enabled: bool,
+    split_layer: usize,
+    batch_spec_k: usize,
+    cv_scale_bits: Arc<AtomicU32>,
+    metrics: Arc<ServerMetrics>,
+    req_tx: Sender<BatchRequest>,
+}
+
+pub fn run_batch_server(mut engine: PipelineBatchEngine, bind_addr: &str) -> std::io::Result<()> {
+    let listener = TcpListener::bind(bind_addr)?;
+    let (req_tx, req_rx) = mpsc::channel::<BatchRequest>();
+
+    let cv_bits = Arc::new(AtomicU32::new(engine.control_vector_scale().to_bits()));
+    let handle = Arc::new(ServerHandle {
+        model_name: engine.cfg.name.clone(),
+        hot_expert_pct: engine.hot_expert_pct,
+        max_slots: engine.max_slots,
+        max_ctx: engine.max_seq_len,
+        slot_concurrent_limit: engine.slot_concurrent_limit,
+        vision_enabled: engine.vision.is_some(),
+        split_layer: engine.split_layer,
+        batch_spec_k: engine.batch_spec_k,
+        cv_scale_bits: Arc::clone(&cv_bits),
+        metrics: Arc::new(ServerMetrics::new()),
+        req_tx,
+    });
+
+    println!(
+        "[QiangDong v1.0.0] Listening on http://{} | 2-Stage Split (L0..{}/L{}..47) | {} Slots @ {} ctx (concurrent/slot={}) | MTP=K{} | Vision={} | Hot={:.1}%",
+        bind_addr,
+        handle.split_layer.saturating_sub(1),
+        handle.split_layer,
+        handle.max_slots,
+        handle.max_ctx,
+        handle.slot_concurrent_limit,
+        handle.batch_spec_k,
+        handle.vision_enabled,
+        handle.hot_expert_pct
+    );
+    println!("[QiangDong v1.0.0] Endpoints: /v1/chat/completions | /v1/messages | /v1/models | /v1/control-vector | /health | /metrics");
+
+    // Dedicated Continuous Batching Scheduler Thread (owns PipelineBatchEngine -> ZERO mutex blocking!)
+    let sched_cv = Arc::clone(&cv_bits);
+    std::thread::spawn(move || {
+        let (fwd_tx, fwd_rx) = mpsc::channel::<BatchRequest>();
+        std::thread::spawn(move || {
+            for mut req in req_rx {
+                if req.params.control_vector_scale.is_none() {
+                    let s = f32::from_bits(sched_cv.load(Ordering::Relaxed));
+                    req.params.control_vector_scale = Some(s);
+                }
+                if fwd_tx.send(req).is_err() {
+                    break;
+                }
+            }
+        });
+        if let Err(e) = engine.run_scheduler_loop(fwd_rx, false) {
+            eprintln!("[QiangDong v1.0.0] Scheduler error: {}", e);
+        }
+    });
+
+    for stream in listener.incoming() {
+        match stream {
+            Ok(s) => {
+                let h = Arc::clone(&handle);
+                std::thread::spawn(move || {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = handle_conn(s, h);
+                    }));
+                });
+            }
+            Err(e) => eprintln!("[QiangDong] Accept error: {}", e),
+        }
+    }
+    Ok(())
+}
+
+fn json_err(msg: &str) -> String {
+    let mut obj = BTreeMap::new();
+    obj.insert("error".into(), JsonValue::String(msg.to_string()));
+    JsonValue::Object(obj).to_json_string()
+}
+
+/// RFC 9112 §5.1 token character validation (rejects whitespace before `:`, control chars, obs-fold).
+fn is_http_token_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            | b'0'..=b'9'
+            | b'A'..=b'Z'
+            | b'a'..=b'z'
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedHeaders {
+    content_len: Option<usize>,
+    is_chunked: bool,
+}
+
+/// Strict RFC 9112 header parser (WenFeng PR #11 #26):
+/// - Rejects obs-fold (leading SP/HTAB)
+/// - Rejects whitespace before `:` and non-token field-names
+/// - Rejects duplicate `Content-Length`, invalid numeric `Content-Length`, and `CL + TE` smuggling
+/// - Caps header count at 128 and total header bytes at 64 KiB
+fn parse_headers_rfc9112<R: BufRead>(reader: &mut R) -> Result<ParsedHeaders, (u16, &'static str)> {
+    let mut content_len: Option<usize> = None;
+    let mut has_te = false;
+    let mut is_chunked = false;
+    let mut header_count = 0usize;
+    let mut header_bytes = 0usize;
+
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).map_err(|_| (400, "Failed reading HTTP headers"))?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        header_bytes = header_bytes.saturating_add(n);
+        if header_bytes > MAX_HEADER_BYTES {
+            return Err((431, "Header section too large"));
+        }
+        header_count += 1;
+        if header_count > 128 {
+            return Err((431, "Too many headers"));
+        }
+        let trimmed_eol = line.trim_end_matches(['\r', '\n']);
+        // Reject obs-fold (leading SP or HTAB)
+        if trimmed_eol.starts_with(' ') || trimmed_eol.starts_with('\t') {
+            return Err((400, "Obsolete header folding rejected"));
+        }
+        let Some((raw_name, raw_val)) = trimmed_eol.split_once(':') else {
+            return Err((400, "Malformed header line (missing colon)"));
+        };
+        if raw_name.is_empty() || !raw_name.bytes().all(is_http_token_byte) {
+            return Err((400, "Invalid HTTP header field-name"));
+        }
+        let kl = raw_name.to_ascii_lowercase();
+        let vt = raw_val.trim_matches([' ', '\t']);
+        if kl == "content-length" {
+            if content_len.is_some() {
+                return Err((400, "Duplicate Content-Length header"));
+            }
+            if vt.is_empty() || !vt.bytes().all(|b| b.is_ascii_digit()) {
+                return Err((400, "Invalid Content-Length value"));
+            }
+            let parsed = vt.parse::<usize>().map_err(|_| (400, "Invalid Content-Length value"))?;
+            if parsed > MAX_BODY_BYTES {
+                return Err((413, "Payload too large"));
+            }
+            content_len = Some(parsed);
+        } else if kl == "transfer-encoding" {
+            if has_te {
+                return Err((400, "Duplicate Transfer-Encoding header"));
+            }
+            has_te = true;
+            if vt.eq_ignore_ascii_case("chunked") {
+                is_chunked = true;
+            } else {
+                return Err((400, "Unsupported Transfer-Encoding"));
+            }
+        }
+    }
+
+    if content_len.is_some() && has_te {
+        return Err((400, "Conflicting Content-Length and Transfer-Encoding"));
+    }
+    Ok(ParsedHeaders { content_len, is_chunked })
+}
+
+/// Strict RFC 9112 §7.1 chunked body decoder with trailer syntax validation.
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (u16, &'static str)> {
+    let mut out = Vec::new();
+    loop {
+        let mut sz_line = String::new();
+        let n = reader.read_line(&mut sz_line).map_err(|_| (400, "Truncated chunk header"))?;
+        if n == 0 {
+            return Err((400, "Unexpected EOF in chunked body"));
+        }
+        let sz_part = sz_line.trim_end_matches(['\r', '\n']).split(';').next().unwrap_or("").trim();
+        if sz_part.is_empty() || !sz_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err((400, "Invalid chunk size"));
+        }
+        let chunk_len = usize::from_str_radix(sz_part, 16).map_err(|_| (400, "Chunk size overflow"))?;
+        if chunk_len == 0 {
+            // Validate optional trailer headers until empty line
+            let mut trailer_count = 0usize;
+            loop {
+                let mut tline = String::new();
+                let tn = reader.read_line(&mut tline).map_err(|_| (400, "Truncated chunk trailer"))?;
+                if tn == 0 || tline == "\r\n" || tline == "\n" {
+                    break;
+                }
+                trailer_count += 1;
+                if trailer_count > 64 {
+                    return Err((431, "Too many chunk trailers"));
+                }
+                let teol = tline.trim_end_matches(['\r', '\n']);
+                if teol.starts_with(' ') || teol.starts_with('\t') {
+                    return Err((400, "Malformed chunk trailer (obs-fold)"));
+                }
+                let Some((tname, _)) = teol.split_once(':') else {
+                    return Err((400, "Malformed chunk trailer"));
+                };
+                if tname.is_empty() || !tname.bytes().all(is_http_token_byte) {
+                    return Err((400, "Invalid chunk trailer name"));
+                }
+            }
+            return Ok(out);
+        }
+        if out.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
+            return Err((413, "Payload too large"));
+        }
+        let start = out.len();
+        out.resize(start + chunk_len, 0);
+        reader.read_exact(&mut out[start..]).map_err(|_| (400, "Truncated chunk payload"))?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).map_err(|_| (400, "Missing chunk CRLF"))?;
+        if crlf != *b"\r\n" {
+            return Err((400, "Invalid chunk terminator"));
+        }
+    }
+}
+
+fn handle_conn(mut stream: TcpStream, h: Arc<ServerHandle>) -> std::io::Result<()> {
+    // Slowloris guard: cap HTTP header + body read at 30s, then lift before long-context inference.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line)? == 0 {
+        return Ok(());
+    }
+    if req_line.len() > 8192 {
+        return write_json(&mut stream, 414, &json_err("Request-URI too long"));
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return write_json(&mut stream, 400, &json_err("Malformed HTTP request"));
+    }
+    let method = parts[0];
+    let path = parts[1].split('?').next().unwrap_or(parts[1]);
+
+    let hdrs = match parse_headers_rfc9112(&mut reader) {
+        Ok(ph) => ph,
+        Err((code, msg)) => return write_json(&mut stream, code, &json_err(msg)),
+    };
+
+    let body = if hdrs.is_chunked {
+        match read_chunked_body(&mut reader) {
+            Ok(b) => b,
+            Err((code, msg)) => return write_json(&mut stream, code, &json_err(msg)),
+        }
+    } else if let Some(cl) = hdrs.content_len {
+        let mut b = vec![0u8; cl];
+        if cl > 0 && reader.read_exact(&mut b).is_err() {
+            return write_json(&mut stream, 400, &json_err("Truncated request body"));
+        }
+        b
+    } else {
+        Vec::new()
+    };
+    let _ = stream.set_read_timeout(None);
+    let body_str = String::from_utf8_lossy(&body);
+
+    match (method, path) {
+        ("GET", "/health") => {
+            let cv = f32::from_bits(h.cv_scale_bits.load(Ordering::Relaxed));
+            let resp = format!(
+                r#"{{"status":"ok","engine":"QiangDong","version":"12.0.0","model":{},"max_slots":{},"max_ctx":{},"slot_concurrent_limit":{},"vision_enabled":{},"split_layer":{},"mtp_k":{},"hot_expert_pct":{:.1},"control_vector_scale":{:.2}}}"#,
+                JsonValue::String(h.model_name.clone()).to_json_string(),
+                h.max_slots, h.max_ctx, h.slot_concurrent_limit,
+                h.vision_enabled, h.split_layer, h.batch_spec_k, h.hot_expert_pct, cv
+            );
+            write_json(&mut stream, 200, &resp)
+        }
+        ("GET", "/metrics") => {
+            let body = format_prometheus_metrics(&h);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes())?;
+            stream.flush()
+        }
+        ("GET", "/v1/models") => {
+            let cv = f32::from_bits(h.cv_scale_bits.load(Ordering::Relaxed));
+            let base_id = JsonValue::String(h.model_name.clone()).to_json_string();
+            let resp = if cv != 0.0 {
+                let stock_id = JsonValue::String(format!("{}-stock", h.model_name)).to_json_string();
+                format!(
+                    r#"{{"object":"list","data":[{{"id":{},"object":"model","owned_by":"qiangdong-sm70"}},{{"id":{},"object":"model","owned_by":"qiangdong-sm70"}}]}}"#,
+                    base_id, stock_id
+                )
+            } else {
+                format!(
+                    r#"{{"object":"list","data":[{{"id":{},"object":"model","owned_by":"qiangdong-sm70"}}]}}"#,
+                    base_id
+                )
+            };
+            write_json(&mut stream, 200, &resp)
+        }
+        ("POST", "/v1/control-vector") => {
+            let Ok(v) = JsonValue::parse(&body_str) else {
+                return write_json(&mut stream, 400, &json_err("Invalid JSON"));
+            };
+            let scale = v.get("scale").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+            h.cv_scale_bits.store(scale.to_bits(), Ordering::Relaxed);
+            write_json(&mut stream, 200, &format!(r#"{{"ok":true,"control_vector_scale":{:.3}}}"#, scale))
+        }
+        ("POST", "/v1/chat/completions") => handle_openai_chat(&mut stream, &body_str, &h),
+        ("POST", "/v1/messages") => handle_anthropic_messages(&mut stream, &body_str, &h),
+        ("OPTIONS", _) => {
+            let hdr = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
+            stream.write_all(hdr.as_bytes())
+        }
+        _ => write_json(&mut stream, 404, &json_err("Not found")),
+    }
+}
+
+fn format_prometheus_metrics(h: &ServerHandle) -> String {
+    let pt = h.metrics.prompt_tokens_total.load(Ordering::Relaxed);
+    let gt = h.metrics.generation_tokens_total.load(Ordering::Relaxed);
+    let rt = h.metrics.requests_total.load(Ordering::Relaxed);
+    let et = h.metrics.requests_error_total.load(Ordering::Relaxed);
+    let ar = h.metrics.active_requests.load(Ordering::Relaxed);
+    format!(
+        "# HELP qiangdong_prompt_tokens_total Total prompt tokens processed\n\
+         # TYPE qiangdong_prompt_tokens_total counter\n\
+         qiangdong_prompt_tokens_total {}\n\
+         # HELP qiangdong_generation_tokens_total Total completion tokens generated\n\
+         # TYPE qiangdong_generation_tokens_total counter\n\
+         qiangdong_generation_tokens_total {}\n\
+         # HELP qiangdong_requests_total Total inference requests received\n\
+         # TYPE qiangdong_requests_total counter\n\
+         qiangdong_requests_total {}\n\
+         # HELP qiangdong_requests_error_total Total failed inference requests\n\
+         # TYPE qiangdong_requests_error_total counter\n\
+         qiangdong_requests_error_total {}\n\
+         # HELP qiangdong_active_requests In-flight inference requests\n\
+         # TYPE qiangdong_active_requests gauge\n\
+         qiangdong_active_requests {}\n\
+         # HELP qiangdong_max_slots Configured concurrent batch slots\n\
+         # TYPE qiangdong_max_slots gauge\n\
+         qiangdong_max_slots {}\n\
+         # HELP qiangdong_max_ctx Configured maximum context length\n\
+         # TYPE qiangdong_max_ctx gauge\n\
+         qiangdong_max_ctx {}\n\
+         # HELP qiangdong_mtp_k Active batched MTP speculative draft depth\n\
+         # TYPE qiangdong_mtp_k gauge\n\
+         qiangdong_mtp_k {}\n\
+         # HELP qiangdong_hot_expert_pct Percentage of MoE experts resident in HBM2 VRAM\n\
+         # TYPE qiangdong_hot_expert_pct gauge\n\
+         qiangdong_hot_expert_pct {:.2}\n",
+        pt, gt, rt, et, ar, h.max_slots, h.max_ctx, h.batch_spec_k, h.hot_expert_pct
+    )
+}
+
+fn parse_stop_strings(val: Option<&JsonValue>) -> Vec<String> {
+    let mut stops = Vec::new();
+    let Some(v) = val else { return stops; };
+    if let Some(s) = v.as_str() {
+        if !s.is_empty() { stops.push(s.to_string()); }
+    } else if let Some(arr) = v.as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if !s.is_empty() { stops.push(s.to_string()); }
+            }
+        }
+    }
+    stops
+}
+
+fn extract_optional_max_tokens(req: &JsonValue) -> Result<Option<usize>, &'static str> {
+    // WenFeng PR #20 fix: skip JSON `null` aliases so `{"max_completion_tokens": null, "max_tokens": 128}` uses 128!
+    let chosen = req
+        .get("max_completion_tokens")
+        .and_then(|x| x.as_u64())
+        .or_else(|| req.get("max_tokens").and_then(|x| x.as_u64()));
+    if let Some(m) = chosen {
+        if m == 0 {
+            return Err("max_tokens must be >= 1");
+        }
+        return Ok(Some(m as usize));
+    }
+    Ok(None)
+}
+
+fn parse_content_multimodal(val: Option<&JsonValue>, raw_images: &mut Vec<RgbImage>) -> Result<String, String> {
+    let Some(v) = val else { return Ok(String::new()); };
+    if let Some(s) = v.as_str() {
+        return Ok(s.replace(IMAGE_PLACEHOLDER, ""));
+    }
+    if let Some(arr) = v.as_array() {
+        let mut out = String::new();
+        for part in arr {
+            let ptype = part.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            match ptype {
+                "text" => {
+                    if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
+                        out.push_str(&t.replace(IMAGE_PLACEHOLDER, ""));
+                    }
+                }
+                "image_url" => {
+                    let url_opt = part
+                        .get("image_url")
+                        .and_then(|iu| iu.get("url").and_then(|u| u.as_str()).or_else(|| iu.as_str()));
+                    if let Some(url) = url_opt {
+                        let img = RgbImage::from_url_or_path(url).map_err(|e| format!("Image decode failed: {}", e))?;
+                        raw_images.push(img);
+                        out.push_str(IMAGE_PLACEHOLDER);
+                    }
+                }
+                "image" => {
+                    if let Some(src) = part.get("source") {
+                        if let Some(data) = src.get("data").and_then(|x| x.as_str()) {
+                            let bytes = decode_base64(data).map_err(|e| format!("Base64 decode failed: {}", e))?;
+                            let img = RgbImage::from_bytes(&bytes).map_err(|e| format!("Image decode failed: {}", e))?;
+                            raw_images.push(img);
+                            out.push_str(IMAGE_PLACEHOLDER);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Ok(out);
+    }
+    Ok(String::new())
+}
+
+/// Zero-VRAM Dual-Model Routing: maps `<model>-stock` / `"stock"` to `cv=0.0` (isolated prefix cache ns=0)
+/// and `<model>-steered` / `"steered"` to active ControlVector scale, with 0 extra VRAM!
+fn resolve_dual_model_cv(req_model: Option<&str>, base_model: &str, live_cv: f32) -> (String, Option<f32>) {
+    let Some(m) = req_model else {
+        return (base_model.to_string(), None);
+    };
+    if m == "stock" || m.ends_with("-stock") {
+        (m.to_string(), Some(0.0))
+    } else if m == "steered" || m.ends_with("-steered") {
+        let eff = if live_cv != 0.0 { live_cv } else { 1.0 };
+        (m.to_string(), Some(eff))
+    } else {
+        (base_model.to_string(), None)
+    }
+}
+
+fn handle_openai_chat(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) -> std::io::Result<()> {
+    let Ok(req) = JsonValue::parse(body_str) else {
+        return write_json(stream, 400, &json_err("Invalid JSON body"));
+    };
+    let is_stream = req.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
+    let include_usage = req
+        .get("stream_options")
+        .and_then(|so| so.get("include_usage"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let mut params = SamplingParams::default();
+    let live_cv = f32::from_bits(h.cv_scale_bits.load(Ordering::Relaxed));
+    let (resp_model, dual_cv) = resolve_dual_model_cv(
+        req.get("model").and_then(|x| x.as_str()),
+        &h.model_name,
+        live_cv,
+    );
+    params.control_vector_scale = dual_cv;
+    if let Some(t) = req.get("temperature").and_then(|x| x.as_f64()) { params.temperature = t as f32; }
+    if let Some(p) = req.get("top_p").and_then(|x| x.as_f64()) { params.top_p = p as f32; }
+    if let Some(k) = req.get("top_k").and_then(|x| x.as_u64()) { params.top_k = k as usize; }
+    match extract_optional_max_tokens(&req) {
+        Ok(Some(m)) => params.max_tokens = m,
+        Ok(None) => {}
+        Err(msg) => return write_json(stream, 400, &json_err(msg)),
+    }
+    if let Some(s) = req.get("seed").and_then(|x| x.as_u64()) { params.seed = s; }
+    if let Some(cv) = req.get("control_vector_scale").and_then(|x| x.as_f64()) {
+        params.control_vector_scale = Some(cv as f32);
+    }
+    if let Some(tb) = req.get("thinking_budget").and_then(|x| x.as_u64()) {
+        params.thinking_budget = clamp_thinking_budget(tb as usize, params.max_tokens);
+    }
+    // Skip JSON `null` alias on chat_template_kwargs.enable_thinking
+    let enable_thinking = req
+        .get("chat_template_kwargs")
+        .and_then(|kw| kw.get("enable_thinking"))
+        .and_then(|x| x.as_bool())
+        .or_else(|| req.get("enable_thinking").and_then(|x| x.as_bool()));
+    if enable_thinking == Some(false) {
+        params.thinking_budget = 1;
+    }
+    params.stop_strings = parse_stop_strings(req.get("stop"));
+
+    let mut msgs = Vec::new();
+    let mut raw_images = Vec::new();
+    if let Some(arr) = req.get("messages").and_then(|x| x.as_array()) {
+        for item in arr {
+            let role = item.get("role").and_then(|x| x.as_str()).unwrap_or("user").to_string();
+            let content = match parse_content_multimodal(item.get("content"), &mut raw_images) {
+                Ok(c) => c,
+                Err(e) => return write_json(stream, 400, &json_err(&e)),
+            };
+            msgs.push((role, content));
+        }
+    }
+    if msgs.is_empty() {
+        return write_json(stream, 400, &json_err("messages must be a non-empty array"));
+    }
+
+    let _guard = ActiveReqGuard::enter(&h.metrics);
+    let req_max_tokens = params.max_tokens;
+    let (tx, rx) = mpsc::channel();
+    if h.req_tx.send(BatchRequest { prompt_tokens: Vec::new(), chat_messages: Some(msgs), raw_images, image_embeds: None, params, reply_tx: tx }).is_err() {
+        h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+        return write_json(stream, 503, &json_err("Scheduler unavailable"));
+    }
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let req_id = format!("chatcmpl-qd-{}", now);
+    let first_ev = match rx.recv() {
+        Ok(BatchStreamEvent::Error(e)) => {
+            h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+            let code = if e.contains("Context") || e.contains("Prompt") || e.contains("exceed") || e.contains("Vision") || e.contains("Image") {
+                400
+            } else {
+                500
+            };
+            return write_json(stream, code, &json_err(&e));
+        }
+        Ok(ev) => ev,
+        Err(_) => {
+            h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+            return write_json(stream, 503, &json_err("Scheduler closed channel"));
+        }
+    };
+    if is_stream {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+        stream.write_all(hdr.as_bytes())?;
+        stream.flush()?;
+
+        for ev in std::iter::once(first_ev).chain(rx.into_iter()) {
+            match ev {
+                BatchStreamEvent::Admitted => {}
+                BatchStreamEvent::Token(chunk) => {
+                    let mut delta = BTreeMap::new();
+                    delta.insert("content".into(), JsonValue::String(chunk));
+                    let mut choice = BTreeMap::new();
+                    choice.insert("index".into(), JsonValue::Number(0.0));
+                    choice.insert("delta".into(), JsonValue::Object(delta));
+                    choice.insert("finish_reason".into(), JsonValue::Null);
+                    let mut root = BTreeMap::new();
+                    root.insert("id".into(), JsonValue::String(req_id.clone()));
+                    root.insert("object".into(), JsonValue::String("chat.completion.chunk".into()));
+                    root.insert("created".into(), JsonValue::Number(now as f64));
+                    root.insert("model".into(), JsonValue::String(resp_model.clone()));
+                    root.insert("choices".into(), JsonValue::Array(vec![JsonValue::Object(choice)]));
+                    let line = format!("data: {}\n\n", JsonValue::Object(root).to_json_string());
+                    if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
+                        return Ok(());
+                    }
+                }
+                BatchStreamEvent::Done(st) => {
+                    h.metrics.prompt_tokens_total.fetch_add(st.prompt_tokens as u64, Ordering::Relaxed);
+                    h.metrics.generation_tokens_total.fetch_add(st.generated_tokens as u64, Ordering::Relaxed);
+                    let reason = if st.generated_tokens >= req_max_tokens { "length" } else { "stop" };
+                    let mut choice = BTreeMap::new();
+                    choice.insert("index".into(), JsonValue::Number(0.0));
+                    choice.insert("delta".into(), JsonValue::Object(BTreeMap::new()));
+                    choice.insert("finish_reason".into(), JsonValue::String(reason.into()));
+                    let mut root = BTreeMap::new();
+                    root.insert("id".into(), JsonValue::String(req_id.clone()));
+                    root.insert("object".into(), JsonValue::String("chat.completion.chunk".into()));
+                    root.insert("created".into(), JsonValue::Number(now as f64));
+                    root.insert("model".into(), JsonValue::String(resp_model.clone()));
+                    root.insert("choices".into(), JsonValue::Array(vec![JsonValue::Object(choice)]));
+                    if include_usage {
+                        let mut usage = BTreeMap::new();
+                        usage.insert("prompt_tokens".into(), JsonValue::Number(st.prompt_tokens as f64));
+                        usage.insert("completion_tokens".into(), JsonValue::Number(st.generated_tokens as f64));
+                        usage.insert("total_tokens".into(), JsonValue::Number((st.prompt_tokens + st.generated_tokens) as f64));
+                        root.insert("usage".into(), JsonValue::Object(usage));
+                    }
+                    let fin_line = format!("data: {}\n\ndata: [DONE]\n\n", JsonValue::Object(root).to_json_string());
+                    let _ = stream.write_all(fin_line.as_bytes());
+                    let _ = stream.flush();
+                    break;
+                }
+                BatchStreamEvent::Error(e) => {
+                    h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+                    let err_line = format!("data: {}\n\ndata: [DONE]\n\n", json_err(&e));
+                    let _ = stream.write_all(err_line.as_bytes());
+                    let _ = stream.flush();
+                    break;
+                }
+            }
+        }
+        Ok(())
+    } else {
+        let mut full_text = String::new();
+        let mut prompt_toks = 0usize;
+        let mut gen_toks = 0usize;
+        for ev in std::iter::once(first_ev).chain(rx.into_iter()) {
+            match ev {
+                BatchStreamEvent::Admitted => {}
+                BatchStreamEvent::Token(s) => full_text.push_str(&s),
+                BatchStreamEvent::Done(st) => {
+                    prompt_toks = st.prompt_tokens;
+                    gen_toks = st.generated_tokens;
+                    h.metrics.prompt_tokens_total.fetch_add(prompt_toks as u64, Ordering::Relaxed);
+                    h.metrics.generation_tokens_total.fetch_add(gen_toks as u64, Ordering::Relaxed);
+                    break;
+                }
+                BatchStreamEvent::Error(e) => {
+                    h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+                    return write_json(stream, 500, &json_err(&e));
+                }
+            }
+        }
+        let reason = if gen_toks >= req_max_tokens { "length" } else { "stop" };
+        let mut msg = BTreeMap::new();
+        msg.insert("role".into(), JsonValue::String("assistant".into()));
+        msg.insert("content".into(), JsonValue::String(full_text));
+        let mut choice = BTreeMap::new();
+        choice.insert("index".into(), JsonValue::Number(0.0));
+        choice.insert("message".into(), JsonValue::Object(msg));
+        choice.insert("finish_reason".into(), JsonValue::String(reason.into()));
+        let mut usage = BTreeMap::new();
+        usage.insert("prompt_tokens".into(), JsonValue::Number(prompt_toks as f64));
+        usage.insert("completion_tokens".into(), JsonValue::Number(gen_toks as f64));
+        usage.insert("total_tokens".into(), JsonValue::Number((prompt_toks + gen_toks) as f64));
+        let mut root = BTreeMap::new();
+        root.insert("id".into(), JsonValue::String(req_id));
+        root.insert("object".into(), JsonValue::String("chat.completion".into()));
+        root.insert("created".into(), JsonValue::Number(now as f64));
+        root.insert("model".into(), JsonValue::String(resp_model));
+        root.insert("choices".into(), JsonValue::Array(vec![JsonValue::Object(choice)]));
+        root.insert("usage".into(), JsonValue::Object(usage));
+        write_json(stream, 200, &JsonValue::Object(root).to_json_string())
+    }
+}
+
+fn handle_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) -> std::io::Result<()> {
+    let Ok(req) = JsonValue::parse(body_str) else {
+        return write_json(stream, 400, &json_err("Invalid JSON body"));
+    };
+    let is_stream = req.get("stream").and_then(|x| x.as_bool()).unwrap_or(false);
+    let mut params = SamplingParams::default();
+    let live_cv = f32::from_bits(h.cv_scale_bits.load(Ordering::Relaxed));
+    let (resp_model, dual_cv) = resolve_dual_model_cv(
+        req.get("model").and_then(|x| x.as_str()),
+        &h.model_name,
+        live_cv,
+    );
+    params.control_vector_scale = dual_cv;
+    if let Some(t) = req.get("temperature").and_then(|x| x.as_f64()) { params.temperature = t as f32; }
+    if let Some(p) = req.get("top_p").and_then(|x| x.as_f64()) { params.top_p = p as f32; }
+    if let Some(k) = req.get("top_k").and_then(|x| x.as_u64()) { params.top_k = k as usize; }
+    if let Some(m) = req.get("max_tokens").and_then(|x| x.as_u64()) {
+        if m == 0 {
+            return write_json(stream, 400, &json_err("max_tokens must be >= 1"));
+        }
+        params.max_tokens = m as usize;
+    }
+    if let Some(tb) = req.get("thinking").and_then(|th| th.get("budget_tokens")).and_then(|x| x.as_u64()) {
+        params.thinking_budget = clamp_thinking_budget(tb as usize, params.max_tokens);
+    }
+    if req.get("thinking").and_then(|th| th.get("type")).and_then(|x| x.as_str()) == Some("disabled") {
+        params.thinking_budget = 1;
+    }
+    params.stop_strings = parse_stop_strings(req.get("stop_sequences"));
+
+    let mut msgs = Vec::new();
+    let mut raw_images = Vec::new();
+    if let Some(sys_val) = req.get("system") {
+        if let Some(sys_str) = sys_val.as_str() {
+            if !sys_str.is_empty() {
+                msgs.push(("system".into(), sys_str.replace(IMAGE_PLACEHOLDER, "")));
+            }
+        } else if let Some(sys_arr) = sys_val.as_array() {
+            let mut joined = String::new();
+            for blk in sys_arr {
+                if let Some(t) = blk.get("text").and_then(|x| x.as_str()) {
+                    if !joined.is_empty() { joined.push('\n'); }
+                    joined.push_str(&t.replace(IMAGE_PLACEHOLDER, ""));
+                }
+            }
+            if !joined.is_empty() {
+                msgs.push(("system".into(), joined));
+            }
+        }
+    }
+    if let Some(arr) = req.get("messages").and_then(|x| x.as_array()) {
+        for item in arr {
+            let role = item.get("role").and_then(|x| x.as_str()).unwrap_or("user").to_string();
+            let content = match parse_content_multimodal(item.get("content"), &mut raw_images) {
+                Ok(c) => c,
+                Err(e) => return write_json(stream, 400, &json_err(&e)),
+            };
+            msgs.push((role, content));
+        }
+    }
+    if msgs.is_empty() {
+        return write_json(stream, 400, &json_err("messages must be a non-empty array"));
+    }
+
+    let _guard = ActiveReqGuard::enter(&h.metrics);
+    let req_max_tokens = params.max_tokens;
+    let (tx, rx) = mpsc::channel();
+    if h.req_tx.send(BatchRequest { prompt_tokens: Vec::new(), chat_messages: Some(msgs), raw_images, image_embeds: None, params, reply_tx: tx }).is_err() {
+        h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+        return write_json(stream, 503, &json_err("Scheduler unavailable"));
+    }
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let msg_id = format!("msg_qd_{}", now);
+    let first_ev = match rx.recv() {
+        Ok(BatchStreamEvent::Error(e)) => {
+            h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+            let code = if e.contains("Context") || e.contains("Prompt") || e.contains("exceed") || e.contains("Vision") || e.contains("Image") {
+                400
+            } else {
+                500
+            };
+            return write_json(stream, code, &json_err(&e));
+        }
+        Ok(ev) => ev,
+        Err(_) => {
+            h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+            return write_json(stream, 503, &json_err("Scheduler closed channel"));
+        }
+    };
+    if is_stream {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+        stream.write_all(hdr.as_bytes())?;
+        let start_ev = format!(
+            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":{},\"type\":\"message\",\"role\":\"assistant\",\"model\":{},\"content\":[],\"stop_reason\":null,\"usage\":{{\"input_tokens\":0,\"output_tokens\":0}}}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
+            JsonValue::String(msg_id).to_json_string(),
+            JsonValue::String(h.model_name.clone()).to_json_string()
+        );
+        stream.write_all(start_ev.as_bytes())?;
+        stream.flush()?;
+
+        for ev in std::iter::once(first_ev).chain(rx.into_iter()) {
+            match ev {
+                BatchStreamEvent::Admitted => {}
+                BatchStreamEvent::Token(chunk) => {
+                    let mut delta = BTreeMap::new();
+                    delta.insert("type".into(), JsonValue::String("text_delta".into()));
+                    delta.insert("text".into(), JsonValue::String(chunk));
+                    let mut root = BTreeMap::new();
+                    root.insert("type".into(), JsonValue::String("content_block_delta".into()));
+                    root.insert("index".into(), JsonValue::Number(0.0));
+                    root.insert("delta".into(), JsonValue::Object(delta));
+                    let line = format!("event: content_block_delta\ndata: {}\n\n", JsonValue::Object(root).to_json_string());
+                    if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
+                        return Ok(());
+                    }
+                }
+                BatchStreamEvent::Done(st) => {
+                    h.metrics.prompt_tokens_total.fetch_add(st.prompt_tokens as u64, Ordering::Relaxed);
+                    h.metrics.generation_tokens_total.fetch_add(st.generated_tokens as u64, Ordering::Relaxed);
+                    let stop_reason = if st.generated_tokens >= req_max_tokens { "max_tokens" } else { "end_turn" };
+                    let fin = format!(
+                        "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{}\"}},\"usage\":{{\"input_tokens\":{},\"output_tokens\":{}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+                        stop_reason, st.prompt_tokens, st.generated_tokens
+                    );
+                    let _ = stream.write_all(fin.as_bytes());
+                    let _ = stream.flush();
+                    break;
+                }
+                BatchStreamEvent::Error(e) => {
+                    h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+                    let err_ev = format!("event: error\ndata: {}\n\n", json_err(&e));
+                    let _ = stream.write_all(err_ev.as_bytes());
+                    let _ = stream.flush();
+                    break;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    let mut full_text = String::new();
+    let mut prompt_toks = 0usize;
+    let mut gen_toks = 0usize;
+    for ev in std::iter::once(first_ev).chain(rx.into_iter()) {
+        match ev {
+            BatchStreamEvent::Admitted => {}
+            BatchStreamEvent::Token(s) => full_text.push_str(&s),
+            BatchStreamEvent::Done(st) => {
+                prompt_toks = st.prompt_tokens;
+                gen_toks = st.generated_tokens;
+                h.metrics.prompt_tokens_total.fetch_add(prompt_toks as u64, Ordering::Relaxed);
+                h.metrics.generation_tokens_total.fetch_add(gen_toks as u64, Ordering::Relaxed);
+                break;
+            }
+            BatchStreamEvent::Error(e) => {
+                h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+                return write_json(stream, 500, &json_err(&e));
+            }
+        }
+    }
+
+    let stop_reason = if gen_toks >= req_max_tokens { "max_tokens" } else { "end_turn" };
+    let mut blk = BTreeMap::new();
+    blk.insert("type".into(), JsonValue::String("text".into()));
+    blk.insert("text".into(), JsonValue::String(full_text));
+    let mut usage = BTreeMap::new();
+    usage.insert("input_tokens".into(), JsonValue::Number(prompt_toks as f64));
+    usage.insert("output_tokens".into(), JsonValue::Number(gen_toks as f64));
+    let mut root = BTreeMap::new();
+    root.insert("id".into(), JsonValue::String(msg_id));
+    root.insert("type".into(), JsonValue::String("message".into()));
+    root.insert("role".into(), JsonValue::String("assistant".into()));
+    root.insert("model".into(), JsonValue::String(resp_model));
+    root.insert("content".into(), JsonValue::Array(vec![JsonValue::Object(blk)]));
+    root.insert("stop_reason".into(), JsonValue::String(stop_reason.into()));
+    root.insert("usage".into(), JsonValue::Object(usage));
+    write_json(stream, 200, &JsonValue::Object(root).to_json_string())
+}
+
+fn write_json(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        413 => "Payload Too Large",
+        414 => "URI Too Long",
+        431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
+        _ => "Internal Server Error",
+    };
+    let resp = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
+        status, reason, body.len(), body
+    );
+    stream.write_all(resp.as_bytes())?;
+    stream.flush()
+}
+
+enum Hy41SchedEvent {
+    Admitted,
+    Token(u32, String),
+    Done(usize, usize, bool), // (prompt_tokens, generated_tokens, hit_length)
+    Error(String),
+}
+
+struct Hy41SchedRequest {
+    messages: Vec<Hy41ChatMessage>,
+    tools_json: Vec<String>,
+    images: Vec<RgbImage>,
+    enable_thinking: bool,
+    think_budget: usize,
+    params: SamplingParams,
+    reply_tx: Sender<Hy41SchedEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ParsedHy41ToolCall {
+    name: String,
+    args_json: String,
+    args_obj: JsonValue,
+}
+
+fn parse_hy41_tool_arg_value(raw: &str) -> JsonValue {
+    let trimmed = raw.trim();
+    if trimmed == "true" {
+        return JsonValue::Bool(true);
+    }
+    if trimmed == "false" {
+        return JsonValue::Bool(false);
+    }
+    if trimmed == "null" {
+        return JsonValue::Null;
+    }
+    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || (!trimmed.is_empty() && (trimmed.as_bytes()[0].is_ascii_digit() || trimmed.as_bytes()[0] == b'-'))
+    {
+        if let Ok(v) = JsonValue::parse(trimmed) {
+            return v;
+        }
+    }
+    JsonValue::String(raw.to_string())
+}
+
+fn parse_hy41_tool_calls(raw: &str) -> (String, Vec<ParsedHy41ToolCall>) {
+    const TCS_OPEN: &str = "<tool_calls:opensource>";
+    const TCS_CLOSE: &str = "</tool_calls:opensource>";
+    const TC_OPEN: &str = "<tool_call:opensource>";
+    const TC_CLOSE: &str = "</tool_call:opensource>";
+    const AK_OPEN: &str = "<arg_key:opensource>";
+    const AK_CLOSE: &str = "</arg_key:opensource>";
+    const AV_OPEN: &str = "<arg_value:opensource>";
+    const AV_CLOSE: &str = "</arg_value:opensource>";
+
+    let first_tag = match (raw.find(TCS_OPEN), raw.find(TC_OPEN)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let Some(start_idx) = first_tag else {
+        return (raw.to_string(), Vec::new());
+    };
+    let prefix = raw[..start_idx].trim_end().to_string();
+    let mut rest = &raw[start_idx..];
+    if let Some(stripped) = rest.strip_prefix(TCS_OPEN) {
+        rest = stripped;
+    }
+    if let Some(end_outer) = rest.find(TCS_CLOSE) {
+        rest = &rest[..end_outer];
+    }
+
+    let mut calls = Vec::new();
+    let mut cursor = rest;
+    while let Some(ci) = cursor.find(TC_OPEN) {
+        cursor = &cursor[ci + TC_OPEN.len()..];
+        let Some(ei) = cursor.find(TC_CLOSE) else {
+            // Incomplete / max_tokens-truncated tool call: NEVER emit a half-written command!
+            break;
+        };
+        let body = &cursor[..ei];
+        cursor = &cursor[ei + TC_CLOSE.len()..];
+        let (name_raw, mut kv_rest) = if let Some(aki) = body.find(AK_OPEN) {
+            (&body[..aki], &body[aki..])
+        } else {
+            (body, "")
+        };
+        let name = name_raw.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let mut map = BTreeMap::new();
+        while let Some(ks) = kv_rest.find(AK_OPEN) {
+            kv_rest = &kv_rest[ks + AK_OPEN.len()..];
+            let Some(ke) = kv_rest.find(AK_CLOSE) else { break; };
+            let key = kv_rest[..ke].trim().to_string();
+            kv_rest = &kv_rest[ke + AK_CLOSE.len()..];
+            let Some(vs) = kv_rest.find(AV_OPEN) else { break; };
+            kv_rest = &kv_rest[vs + AV_OPEN.len()..];
+            let (val_str, next_rest) = if let Some(ve) = kv_rest.find(AV_CLOSE) {
+                (&kv_rest[..ve], &kv_rest[ve + AV_CLOSE.len()..])
+            } else {
+                (kv_rest, "")
+            };
+            kv_rest = next_rest;
+            if !key.is_empty() {
+                map.insert(key, parse_hy41_tool_arg_value(val_str));
+            }
+        }
+        let args_obj = JsonValue::Object(map);
+        let args_json = args_obj.to_json_string();
+        calls.push(ParsedHy41ToolCall { name, args_json, args_obj });
+    }
+    (prefix, calls)
+}
+
+fn json_tool_args_to_pairs(val: Option<&JsonValue>) -> Vec<(String, String)> {
+    let Some(v) = val else { return Vec::new(); };
+    let owned: Option<JsonValue> = if let Some(s) = v.as_str() {
+        JsonValue::parse(s).ok()
+    } else {
+        None
+    };
+    let target = owned.as_ref().unwrap_or(v);
+    let mut out = Vec::new();
+    if let Some(obj) = target.as_object() {
+        for (k, av) in obj {
+            let s = match av {
+                JsonValue::String(st) => st.clone(),
+                other => other.to_json_string(),
+            };
+            out.push((k.clone(), s));
+        }
+    }
+    out
+}
+
+fn extract_openai_tools_json(jv: &JsonValue) -> (Vec<String>, Option<String>) {
+    let mut forced_hint: Option<String> = None;
+    if let Some(tc) = jv.get("tool_choice") {
+        if tc.as_str() == Some("none") {
+            return (Vec::new(), None);
+        } else if tc.as_str() == Some("required") {
+            forced_hint = Some("You must call at least one provided tool to answer this request.".into());
+        } else if let Some(fname) = tc
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(|n| n.as_str())
+        {
+            forced_hint = Some(format!("You must call the function `{}` to answer this request.", fname));
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(arr) = jv.get("tools").and_then(|v| v.as_array()) {
+        for tool in arr {
+            let func = tool.get("function").unwrap_or(tool);
+            if let Some(obj) = func.as_object() {
+                let mut filtered = BTreeMap::new();
+                for (k, v) in obj {
+                    if k != "defer_loading" && k != "strict" {
+                        filtered.insert(k.clone(), v.clone());
+                    }
+                }
+                out.push(JsonValue::Object(filtered).to_json_string());
+            }
+        }
+    }
+    (out, forced_hint)
+}
+
+fn extract_anthropic_tools_json(jv: &JsonValue) -> (Vec<String>, Option<String>) {
+    let mut forced_hint: Option<String> = None;
+    if let Some(tc) = jv.get("tool_choice") {
+        match tc.get("type").and_then(|v| v.as_str()) {
+            Some("none") => return (Vec::new(), None),
+            Some("any") => forced_hint = Some("You must call at least one provided tool to answer this request.".into()),
+            Some("tool") => {
+                if let Some(name) = tc.get("name").and_then(|v| v.as_str()) {
+                    forced_hint = Some(format!("You must call the function `{}` to answer this request.", name));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(arr) = jv.get("tools").and_then(|v| v.as_array()) {
+        for tool in arr {
+            let Some(obj) = tool.as_object() else { continue; };
+            let mut m = BTreeMap::new();
+            if let Some(n) = obj.get("name") { m.insert("name".into(), n.clone()); }
+            if let Some(d) = obj.get("description") { m.insert("description".into(), d.clone()); }
+            if let Some(p) = obj.get("input_schema").or_else(|| obj.get("parameters")) {
+                m.insert("parameters".into(), p.clone());
+            }
+            out.push(JsonValue::Object(m).to_json_string());
+        }
+    }
+    (out, forced_hint)
+}
+
+fn parse_openai_hy41_messages(arr: &[JsonValue], raw_images: &mut Vec<RgbImage>) -> Result<Vec<Hy41ChatMessage>, String> {
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
+        let content = parse_content_multimodal(item.get("content"), raw_images)?;
+        let reasoning = item
+            .get("reasoning_content")
+            .or_else(|| item.get("reasoning"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let tool_call_id = item.get("tool_call_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let mut tool_calls = Vec::new();
+        if let Some(tcs) = item.get("tool_calls").and_then(|v| v.as_array()) {
+            for (idx, tc) in tcs.iter().enumerate() {
+                let id = tc.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| format!("call_{}", idx));
+                let func = tc.get("function").unwrap_or(tc);
+                let name = func.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let args = json_tool_args_to_pairs(func.get("arguments"));
+                if !name.is_empty() {
+                    tool_calls.push(Hy41ChatToolCall { id, name, args });
+                }
+            }
+        }
+        out.push(Hy41ChatMessage { role, content, reasoning, tool_calls, tool_call_id });
+    }
+    Ok(out)
+}
+
+fn parse_anthropic_hy41_messages(jv: &JsonValue, raw_images: &mut Vec<RgbImage>) -> Result<Vec<Hy41ChatMessage>, String> {
+    let mut out = Vec::new();
+    if let Some(sys_val) = jv.get("system") {
+        if let Some(sys_str) = sys_val.as_str() {
+            if !sys_str.is_empty() {
+                out.push(Hy41ChatMessage {
+                    role: "system".into(),
+                    content: sys_str.replace(IMAGE_PLACEHOLDER, ""),
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                });
+            }
+        } else if let Some(sys_arr) = sys_val.as_array() {
+            let mut joined = String::new();
+            for blk in sys_arr {
+                if let Some(t) = blk.get("text").and_then(|x| x.as_str()) {
+                    if !joined.is_empty() { joined.push('\n'); }
+                    joined.push_str(&t.replace(IMAGE_PLACEHOLDER, ""));
+                }
+            }
+            if !joined.is_empty() {
+                out.push(Hy41ChatMessage {
+                    role: "system".into(),
+                    content: joined,
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                });
+            }
+        }
+    }
+    if let Some(arr) = jv.get("messages").and_then(|v| v.as_array()) {
+        for item in arr {
+            let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user").to_string();
+            if let Some(blocks) = item.get("content").and_then(|v| v.as_array()) {
+                let mut text_parts = String::new();
+                let mut tool_calls = Vec::new();
+                let mut tool_results: Vec<Hy41ChatMessage> = Vec::new();
+                for (bidx, blk) in blocks.iter().enumerate() {
+                    let btype = blk.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    match btype {
+                        "text" => {
+                            if let Some(t) = blk.get("text").and_then(|v| v.as_str()) {
+                                text_parts.push_str(&t.replace(IMAGE_PLACEHOLDER, ""));
+                            }
+                        }
+                        "image" | "image_url" => {
+                            let one = parse_content_multimodal(Some(&JsonValue::Array(vec![blk.clone()])), raw_images)?;
+                            text_parts.push_str(&one);
+                        }
+                        "tool_use" => {
+                            let id = blk.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| format!("toolu_{}", bidx));
+                            let name = blk.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            let args = json_tool_args_to_pairs(blk.get("input"));
+                            if !name.is_empty() {
+                                tool_calls.push(Hy41ChatToolCall { id, name, args });
+                            }
+                        }
+                        "tool_result" => {
+                            let cid = blk.get("tool_use_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+                            let ctext = parse_content_multimodal(blk.get("content"), raw_images)?;
+                            tool_results.push(Hy41ChatMessage {
+                                role: "tool".into(),
+                                content: ctext,
+                                reasoning: None,
+                                tool_calls: Vec::new(),
+                                tool_call_id: cid,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                for tr in tool_results {
+                    out.push(tr);
+                }
+                if !text_parts.is_empty() || !tool_calls.is_empty() {
+                    out.push(Hy41ChatMessage {
+                        role,
+                        content: text_parts,
+                        reasoning: None,
+                        tool_calls,
+                        tool_call_id: None,
+                    });
+                }
+            } else {
+                let content = parse_content_multimodal(item.get("content"), raw_images)?;
+                out.push(Hy41ChatMessage {
+                    role,
+                    content,
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn inject_tool_choice_hint(messages: &mut Vec<Hy41ChatMessage>, hint: Option<String>) {
+    let Some(h) = hint else { return; };
+    if let Some(first) = messages.first_mut() {
+        if first.role == "system" {
+            if !first.content.is_empty() { first.content.push('\n'); }
+            first.content.push_str(&h);
+            return;
+        }
+    }
+    messages.insert(0, Hy41ChatMessage {
+        role: "system".into(),
+        content: h,
+        reasoning: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+    });
+}
+
+struct Hy41ActiveSlot {
+    slot_id: usize,
+    pos: usize,
+    next_tok: u32,
+    prompt_tokens: usize,
+    generated: usize,
+    params: SamplingParams,
+    rng: u64,
+    utf8: StreamUtf8Decoder,
+    stop_buf: String,
+    guard: ThinkingGuard,
+    think_fence_open: bool,
+    think_fence_tail: String,
+    skip_spec_once: bool,
+    reply_tx: Sender<Hy41SchedEvent>,
+}
+
+/// Update markdown triple-backtick fence parity while streaming `<think:opensource>` text so
+/// graceful budget-forcing can close any half-written scratchpad code fence before `</think:opensource>`.
+fn hy41_update_fence_parity(open: &mut bool, tail: &mut String, piece: &str) {
+    if piece.is_empty() { return; }
+    tail.push_str(piece);
+    while let Some(idx) = tail.find("```") {
+        *open = !*open;
+        tail.drain(..idx + 3);
+    }
+    if tail.len() > 2 {
+        let mut cut = tail.len() - 2;
+        while cut < tail.len() && !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail.drain(..cut);
+    }
+}
+
+/// Graceful Thinking Budget Forcing: instead of slamming a bare `</think:opensource>` mid-expression
+/// (which causes Hy4.1 to ignore the tag and keep thinking in `content`), inject a short in-distribution
+/// wrap-up cue + exact `</think:opensource>` token in one fast `<20ms` chunk and sample the clean first answer token!
+fn hy41_graceful_close_think(
+    engine: &mut Hy41Engine,
+    slot_id: usize,
+    cut_pos: usize,
+    end_id: u32,
+    fence_open: bool,
+    params: &SamplingParams,
+    rng: &mut u64,
+) -> qd_core::Result<(usize, u32)> {
+    let cue = if fence_open {
+        "\n```\n\nI have finished planning and will now write the complete final answer.\n"
+    } else {
+        "\n\nI have finished planning and will now write the complete final answer.\n"
+    };
+    let mut close_toks = engine.tokenizer.encode(cue);
+    close_toks.push(end_id);
+    if cut_pos + close_toks.len() + 2 >= engine.slot_ctx {
+        close_toks.clear();
+        close_toks.push(end_id);
+    }
+    engine.inject_tokens_slot(slot_id, cut_pos, &close_toks)?;
+    let next_ans = engine.sample_from_logits_slot(0, params, rng)?;
+    Ok((cut_pos + close_toks.len(), next_ans))
+}
+
+struct Hy41ServerHandle {
+    req_tx: Mutex<Sender<Hy41SchedRequest>>,
+    model_name: String,
+    slot_ctx: usize,
+    num_slots: usize,
+    hot_pct: f64,
+    metrics: Arc<ServerMetrics>,
+    dfly2_proposed: Arc<AtomicU64>,
+    dfly2_accepted: Arc<AtomicU64>,
+}
+
+fn hy41_resolve_thinking_config(jv: &JsonValue, max_tokens: usize) -> (bool, usize) {
+    let effort = jv.get("reasoning_effort").and_then(|v| v.as_str()).unwrap_or("high");
+    let enable = hy41_resolve_enable_thinking(jv);
+    if !enable {
+        return (false, 0);
+    }
+    let explicit = jv
+        .get("thinking_budget")
+        .and_then(|v| v.as_u64())
+        .or_else(|| jv.get("chat_template_kwargs").and_then(|kw| kw.get("thinking_budget")).and_then(|v| v.as_u64()))
+        .or_else(|| jv.get("thinking").and_then(|th| th.get("budget_tokens")).and_then(|v| v.as_u64()))
+        .unwrap_or(0) as usize;
+    (true, resolve_hy41_thinking_budget(explicit, max_tokens, effort))
+}
+
+fn hy41_resolve_enable_thinking(jv: &JsonValue) -> bool {
+    let effort = jv.get("reasoning_effort").and_then(|v| v.as_str()).unwrap_or("default");
+    if effort == "no_think" || effort == "none" {
+        return false;
+    }
+    if let Some(b) = jv
+        .get("chat_template_kwargs")
+        .and_then(|kw| kw.get("enable_thinking"))
+        .and_then(|v| v.as_bool())
+    {
+        return b;
+    }
+    jv.get("enable_thinking").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
+fn hy41_apply_stop_strings(acc: &mut String, piece: &str, stops: &[String]) -> (String, bool) {
+    if stops.is_empty() || piece.is_empty() {
+        return (piece.to_string(), false);
+    }
+    let prev_len = acc.len();
+    acc.push_str(piece);
+    let mut earliest: Option<usize> = None;
+    for st in stops {
+        if st.is_empty() { continue; }
+        if let Some(idx) = acc.find(st.as_str()) {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(idx),
+                None => idx,
+            });
+        }
+    }
+    if let Some(stop_idx) = earliest {
+        let keep = stop_idx.saturating_sub(prev_len).min(piece.len());
+        return (piece[..keep].to_string(), true);
+    }
+    let max_stop = stops.iter().map(|s| s.len()).max().unwrap_or(0);
+    if max_stop > 1 && acc.len() > max_stop {
+        let mut cut = acc.len() - (max_stop - 1);
+        while cut < acc.len() && !acc.is_char_boundary(cut) {
+            cut += 1;
+        }
+        acc.drain(..cut);
+    }
+    (piece.to_string(), false)
+}
+
+fn format_hy41_prometheus_metrics(h: &Hy41ServerHandle) -> String {
+    let pt = h.metrics.prompt_tokens_total.load(Ordering::Relaxed);
+    let gt = h.metrics.generation_tokens_total.load(Ordering::Relaxed);
+    let rt = h.metrics.requests_total.load(Ordering::Relaxed);
+    let et = h.metrics.requests_error_total.load(Ordering::Relaxed);
+    let ar = h.metrics.active_requests.load(Ordering::Relaxed);
+    let dp = h.dfly2_proposed.load(Ordering::Relaxed);
+    let da = h.dfly2_accepted.load(Ordering::Relaxed);
+    format!(
+        "# HELP qiangdong_prompt_tokens_total Total prefilled prompt tokens\n\
+         # TYPE qiangdong_prompt_tokens_total counter\n\
+         qiangdong_prompt_tokens_total {}\n\
+         # HELP qiangdong_generated_tokens_total Total generated tokens\n\
+         # TYPE qiangdong_generated_tokens_total counter\n\
+         qiangdong_generated_tokens_total {}\n\
+         # HELP qiangdong_requests_total Total chat/messages requests\n\
+         # TYPE qiangdong_requests_total counter\n\
+         qiangdong_requests_total {}\n\
+         # HELP qiangdong_requests_error_total Total failed requests\n\
+         # TYPE qiangdong_requests_error_total counter\n\
+         qiangdong_requests_error_total {}\n\
+         # HELP qiangdong_active_requests Currently in-flight requests\n\
+         # TYPE qiangdong_active_requests gauge\n\
+         qiangdong_active_requests {}\n\
+         # HELP qiangdong_max_slots Configured concurrent KV slots\n\
+         # TYPE qiangdong_max_slots gauge\n\
+         qiangdong_max_slots {}\n\
+         # HELP qiangdong_slot_ctx Configured context length per slot\n\
+         # TYPE qiangdong_slot_ctx gauge\n\
+         qiangdong_slot_ctx {}\n\
+         # HELP qiangdong_hot_expert_pct Percentage of MoE experts resident in HBM2 VRAM\n\
+         # TYPE qiangdong_hot_expert_pct gauge\n\
+         qiangdong_hot_expert_pct {:.2}\n\
+         # HELP qiangdong_dfly2_proposed_total Total DFly2.1/PLD proposed draft tokens\n\
+         # TYPE qiangdong_dfly2_proposed_total counter\n\
+         qiangdong_dfly2_proposed_total {}\n\
+         # HELP qiangdong_dfly2_accepted_total Total DFly2.1/PLD accepted draft tokens\n\
+         # TYPE qiangdong_dfly2_accepted_total counter\n\
+         qiangdong_dfly2_accepted_total {}\n",
+        pt, gt, rt, et, ar, h.num_slots, h.slot_ctx, h.hot_pct, dp, da
+    )
+}
+
+/// OpenAI & Anthropic-compatible Continuous-Batching HTTP/1.1 + SSE Server for `QiangDong v1.0.0 (Hy4.1-flash)`.
+/// Optimized for C1..C4: Sub-Chunked Layer-Major `2048` MoE Prefill + 4-Slot Prefix KV Reuse + Prefill-Decode Interleaving +
+/// Closed-Form Dinkelbach + Online PAV Cost Calibrator + 6-Gram `propose_after` + `Q4_0_SOA` Draft LM-Head + `Q8_0` DSA KV!
+pub fn run_hy41_server(mut engine: Hy41Engine, bind_addr: &str) -> std::io::Result<()> {
+    let listener = TcpListener::bind(bind_addr)?;
+    let model_name = engine.cfg.name.clone();
+    let max_ctx = engine.slot_ctx;
+    let num_slots = engine.num_slots;
+    let hot_pct = engine.hot_expert_pct;
+    let has_dfly = engine.dfly2.is_some();
+    let has_vis = engine.vision.is_some();
+    let dsa_q8 = engine.dsa_kv_q8;
+    println!(
+        "[QiangDong v1.0.0 Hy4.1] Listening on http://{} | Model={} | slots={}x{} | DSA-KV={} | TP2-MLA+EP2 Hot={:.1}% | Batched-DFly2.1={} | Vision={}",
+        bind_addr, model_name, num_slots, max_ctx,
+        if engine.host_dsa_kv { "1M-HostRAM-Q8_0" } else if dsa_q8 { "Q8_0+Top2048" } else { "FP16+Top2048" },
+        hot_pct,
+        if has_dfly { "ON (C1..C4 Dinkelbach+TVD0)" } else { "OFF" },
+        if has_vis { "SigLIP2-2048+3D-MRoPE" } else { "OFF" }
+    );
+
+    let (req_tx, req_rx) = mpsc::channel::<Hy41SchedRequest>();
+    let metrics = Arc::new(ServerMetrics::new());
+    let dfly2_proposed = Arc::new(AtomicU64::new(0));
+    let dfly2_accepted = Arc::new(AtomicU64::new(0));
+    let dp_sched = Arc::clone(&dfly2_proposed);
+    let da_sched = Arc::clone(&dfly2_accepted);
+
+    // Dedicated GPU Continuous-Batching Scheduler Thread (pinned to NUMA 0 for zero-QPI GPU 0 control!)
+    std::thread::spawn(move || {
+        if engine.hot_expert_pct >= 99.9 && std::env::var("QD_NO_NUMA_PIN").map(|v| v != "1").unwrap_or(true) {
+            let _ = engine.rt.pin_current_thread_to_gpu(0);
+        }
+        struct Hy41PrefillingSlot {
+            slot_id: usize,
+            prompt_ids: Vec<u32>,
+            vis_emb: Option<Vec<f32>>,
+            vis_cur: usize,
+            pos: usize,
+            req: Hy41SchedRequest,
+            rng: u64,
+        }
+
+        let mut pending: std::collections::VecDeque<Hy41SchedRequest> = std::collections::VecDeque::new();
+        let mut active: Vec<Hy41ActiveSlot> = Vec::new();
+        let mut prefilling: Option<Hy41PrefillingSlot> = None;
+        let mut free_slots: Vec<usize> = (0..engine.num_slots).rev().collect();
+        let interleave_steps = std::env::var("QD_PREFILL_INTERLEAVE")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(8);
+        let mut decode_budget_before_prefill = 0usize;
+        let eos_id = engine.cfg.eos_token_id;
+        let eot_id = 120_008u32;
+
+        loop {
+            // Drain newly arrived requests
+            if active.is_empty() && pending.is_empty() && prefilling.is_none() {
+                match req_rx.recv() {
+                    Ok(r) => pending.push_back(r),
+                    Err(_) => break,
+                }
+            }
+            while let Ok(r) = req_rx.try_recv() {
+                pending.push_back(r);
+            }
+
+            // v17.0 Admit pending requests with 4-Slot Prefix KV Reuse + Chunked Prefill-Decode Interleaving!
+            while decode_budget_before_prefill == 0 && (prefilling.is_some() || (!pending.is_empty() && !free_slots.is_empty())) {
+                if prefilling.is_none() {
+                    let req = pending.pop_front().unwrap();
+                    let encoded = if req.images.is_empty() {
+                        Ok((engine.tokenizer.encode_hy41_chat_rich(&req.messages, &req.tools_json, true, req.enable_thinking), None))
+                    } else {
+                        encode_hy41_multimodal_chat_mrope(
+                            &engine.tokenizer, &engine.rt, engine.vision.as_ref(),
+                            &req.messages, &req.tools_json, &req.images, req.enable_thinking,
+                        )
+                    };
+                    let (prompt_ids, mm_payload) = match encoded {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = req.reply_tx.send(Hy41SchedEvent::Error(format!("{}", e)));
+                            continue;
+                        }
+                    };
+                    let (vis_emb, mrope_pos, rope_delta) = match mm_payload {
+                        Some(p) => (Some(p.vis_embeds), Some(p.mrope_pos), p.rope_delta),
+                        None => (None, None, 0),
+                    };
+                    let n_prompt = prompt_ids.len();
+                    if n_prompt == 0 || n_prompt + 8 >= engine.slot_ctx {
+                        let _ = req.reply_tx.send(Hy41SchedEvent::Error(format!(
+                            "Prompt length {} exceeds slot context limit {}", n_prompt, engine.slot_ctx
+                        )));
+                        continue;
+                    }
+                    let vis_hash = compute_vis_hash(vis_emb.as_deref());
+                    let (sid, resume_pos) = engine.find_best_prefix_slot(&free_slots, &prompt_ids, vis_hash);
+                    if let Some(pos_in_free) = free_slots.iter().position(|&x| x == sid) {
+                        free_slots.remove(pos_in_free);
+                    }
+                    let vis_cur = engine.prepare_slot_for_prefill_mrope(
+                        sid, &prompt_ids, vis_hash, resume_pos, mrope_pos.as_deref(), rope_delta,
+                    );
+                    let rng = req.params.seed.max(1);
+                    prefilling = Some(Hy41PrefillingSlot {
+                        slot_id: sid,
+                        prompt_ids,
+                        vis_emb,
+                        vis_cur,
+                        pos: resume_pos,
+                        req,
+                        rng,
+                    });
+                }
+
+                let mut pf = prefilling.take().unwrap();
+                // Full Layer-Major 2048 chunk when solo; 512 chunk when active users are waiting for interleaved decode!
+                let chunk_budget = if active.is_empty() { engine.moe_chunk } else { 512 };
+                match engine.prefill_slot_step(
+                    pf.slot_id, &pf.prompt_ids, pf.pos, chunk_budget,
+                    pf.vis_emb.as_deref(), &mut pf.vis_cur,
+                ) {
+                    Ok((new_pos, false)) => {
+                        pf.pos = new_pos;
+                        prefilling = Some(pf);
+                        while let Ok(r) = req_rx.try_recv() {
+                            pending.push_back(r);
+                        }
+                        if !active.is_empty() && interleave_steps > 0 {
+                            decode_budget_before_prefill = interleave_steps;
+                            break;
+                        }
+                    }
+                    Ok((_, true)) => {
+                        let n_prompt = pf.prompt_ids.len();
+                        let sid = pf.slot_id;
+                        let mut rng = pf.rng;
+                        let req = pf.req;
+                        let first_tok = match engine.sample_from_logits_slot(0, &req.params, &mut rng) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                let _ = req.reply_tx.send(Hy41SchedEvent::Error(format!("{}", e)));
+                                free_slots.push(sid);
+                                continue;
+                            }
+                        };
+                        if req.reply_tx.send(Hy41SchedEvent::Admitted).is_err() {
+                            free_slots.push(sid);
+                            continue;
+                        }
+                        if first_tok == eos_id || first_tok == eot_id {
+                            let _ = req.reply_tx.send(Hy41SchedEvent::Done(n_prompt, 0, false));
+                            free_slots.push(sid);
+                            continue;
+                        }
+                        let mut utf8 = StreamUtf8Decoder::default();
+                        let mut stop_buf = String::new();
+                        let mut guard = ThinkingGuard::new_active(
+                            req.enable_thinking,
+                            req.think_budget,
+                            16,
+                            Some(120_029),
+                            Some(120_030),
+                        );
+                        let mut emit_tok = first_tok;
+                        let mut cur_pos = n_prompt;
+                        let mut think_fence_open = false;
+                        let mut think_fence_tail = String::new();
+                        let mut skip_spec_once = false;
+                        match guard.observe(first_tok) {
+                            GuardAction::ForceCloseThink(end_id) => {
+                                let end_txt = utf8.push_bytes(&engine.tokenizer.decode_token_bytes(end_id));
+                                let _ = req.reply_tx.send(Hy41SchedEvent::Token(end_id, end_txt));
+                                match hy41_graceful_close_think(&mut engine, sid, n_prompt, end_id, false, &req.params, &mut rng) {
+                                    Ok((np, ans_tok)) => {
+                                        cur_pos = np;
+                                        emit_tok = ans_tok;
+                                    }
+                                    Err(_) => {
+                                        emit_tok = end_id;
+                                        skip_spec_once = true;
+                                    }
+                                }
+                            }
+                            GuardAction::ForceStopLoop => {
+                                let _ = req.reply_tx.send(Hy41SchedEvent::Done(n_prompt, 0, false));
+                                free_slots.push(sid);
+                                continue;
+                            }
+                            GuardAction::Continue => {}
+                        }
+                        if emit_tok == eos_id || emit_tok == eot_id {
+                            let _ = req.reply_tx.send(Hy41SchedEvent::Done(n_prompt, 1, false));
+                            free_slots.push(sid);
+                            continue;
+                        }
+                        let raw_piece = utf8.push_bytes(&engine.tokenizer.decode_token_bytes(emit_tok));
+                        if guard.in_think {
+                            hy41_update_fence_parity(&mut think_fence_open, &mut think_fence_tail, &raw_piece);
+                        }
+                        let (piece, hit_stop) = hy41_apply_stop_strings(&mut stop_buf, &raw_piece, &req.params.stop_strings);
+                        let send_ok = if !piece.is_empty() || !hit_stop {
+                            req.reply_tx.send(Hy41SchedEvent::Token(emit_tok, piece)).is_ok()
+                        } else {
+                            true
+                        };
+                        if !send_ok || hit_stop || req.params.max_tokens <= 1 {
+                            let hit_len = !hit_stop && req.params.max_tokens <= 1;
+                            let _ = req.reply_tx.send(Hy41SchedEvent::Done(n_prompt, 1, hit_len));
+                            free_slots.push(sid);
+                            continue;
+                        }
+                        active.push(Hy41ActiveSlot {
+                            slot_id: sid,
+                            pos: cur_pos,
+                            next_tok: emit_tok,
+                            prompt_tokens: n_prompt,
+                            generated: 1,
+                            params: req.params,
+                            rng,
+                            utf8,
+                            stop_buf,
+                            guard,
+                            think_fence_open,
+                            think_fence_tail,
+                            skip_spec_once,
+                            reply_tx: req.reply_tx,
+                        });
+                        while let Ok(r) = req_rx.try_recv() {
+                            pending.push_back(r);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = pf.req.reply_tx.send(Hy41SchedEvent::Error(format!("{}", e)));
+                        free_slots.push(pf.slot_id);
+                    }
+                }
+            }
+
+            if active.is_empty() {
+                decode_budget_before_prefill = 0;
+                continue;
+            }
+            if decode_budget_before_prefill > 0 {
+                decode_budget_before_prefill -= 1;
+            }
+
+            // v17.0 Auto Dinkelbach + 6-Gram propose_after Superblock + Strict TVD=0 T>=0 Speculative Rejection Sampling!
+            if !active.is_empty()
+                && active.len() <= 4
+                && engine.dfly2.is_some()
+                && active.iter().all(|a| !a.skip_spec_once && a.pos + 12 < engine.slot_ctx)
+            {
+                let slot_ids: Vec<usize> = active.iter().map(|a| a.slot_id).collect();
+                let toks: Vec<u32> = active.iter().map(|a| a.next_tok).collect();
+                let positions: Vec<usize> = active.iter().map(|a| a.pos).collect();
+                let param_refs: Vec<&SamplingParams> = active.iter().map(|a| &a.params).collect();
+                let mut rngs: Vec<u64> = active.iter().map(|a| a.rng).collect();
+                let c4_k = std::env::var("QD_C4_DFLY2_K").ok().and_then(|s| s.parse::<usize>().ok());
+                let allow_spec = c4_k.map(|v| v > 0).unwrap_or(true);
+                let k_draft = c4_k.unwrap_or(0);
+                if allow_spec {
+                    if let Ok(Some((per_user, prop, acc))) = engine.step_batch_dfly2_ex(
+                        &slot_ids, &toks, &positions, k_draft, &param_refs, &mut rngs,
+                    ) {
+                        for (a, r) in active.iter_mut().zip(rngs.into_iter()) {
+                            a.rng = r;
+                        }
+                        dp_sched.fetch_add(prop as u64, Ordering::Relaxed);
+                        da_sched.fetch_add(acc as u64, Ordering::Relaxed);
+                        let mut next_active = Vec::with_capacity(active.len());
+                        for (mut a, (acc_drafts, bonus_tok)) in active.into_iter().zip(per_user.into_iter()) {
+                            let orig_pos = a.pos;
+                            a.pos = orig_pos + 1 + acc_drafts.len();
+                            let mut done = false;
+                            let mut hit_length = false;
+                            let mut forced_close_mid = false;
+                            for (d_idx, &t) in acc_drafts.iter().enumerate() {
+                                if t == eos_id || t == eot_id { done = true; break; }
+                                let was_in_think = a.guard.in_think;
+                                let act = a.guard.observe(t);
+                                if act == GuardAction::ForceStopLoop { done = true; break; }
+                                a.generated += 1;
+                                let raw_p = a.utf8.push_bytes(&engine.tokenizer.decode_token_bytes(t));
+                                if was_in_think {
+                                    hy41_update_fence_parity(&mut a.think_fence_open, &mut a.think_fence_tail, &raw_p);
+                                }
+                                let (p, hit_stop) = hy41_apply_stop_strings(&mut a.stop_buf, &raw_p, &a.params.stop_strings);
+                                if (!p.is_empty() || !hit_stop) && a.reply_tx.send(Hy41SchedEvent::Token(t, p)).is_err() {
+                                    done = true; break;
+                                }
+                                if hit_stop { done = true; break; }
+                                if a.generated >= a.params.max_tokens {
+                                    hit_length = true; done = true; break;
+                                }
+                                if let GuardAction::ForceCloseThink(end_id) = act {
+                                    // Gracefully close any open code fence + conclude thought + inject </think:opensource>!
+                                    let cut_pos = orig_pos + 1 + d_idx + 1;
+                                    let end_txt = a.utf8.push_bytes(&engine.tokenizer.decode_token_bytes(end_id));
+                                    if a.reply_tx.send(Hy41SchedEvent::Token(end_id, end_txt)).is_err() {
+                                        done = true; break;
+                                    }
+                                    match hy41_graceful_close_think(
+                                        &mut engine, a.slot_id, cut_pos, end_id, a.think_fence_open, &a.params, &mut a.rng,
+                                    ) {
+                                        Ok((new_pos, ans_tok)) => {
+                                            a.pos = new_pos;
+                                            if ans_tok == eos_id || ans_tok == eot_id {
+                                                done = true;
+                                            } else {
+                                                a.generated += 1;
+                                                let rp = a.utf8.push_bytes(&engine.tokenizer.decode_token_bytes(ans_tok));
+                                                let (ap, hs) = hy41_apply_stop_strings(&mut a.stop_buf, &rp, &a.params.stop_strings);
+                                                if (!ap.is_empty() || !hs) && a.reply_tx.send(Hy41SchedEvent::Token(ans_tok, ap)).is_err() {
+                                                    done = true;
+                                                } else if hs {
+                                                    done = true;
+                                                } else if a.generated >= a.params.max_tokens {
+                                                    hit_length = true; done = true;
+                                                }
+                                                a.next_tok = ans_tok;
+                                            }
+                                        }
+                                        Err(_) => {
+                                            a.pos = cut_pos;
+                                            engine.kv_slots[a.slot_id].seq_tokens.truncate(cut_pos);
+                                            engine.kv_slots[a.slot_id].cached_tokens.truncate(cut_pos);
+                                            a.generated += 1;
+                                            a.next_tok = end_id;
+                                            a.skip_spec_once = true;
+                                        }
+                                    }
+                                    forced_close_mid = true;
+                                    break;
+                                }
+                            }
+                            if !done && !forced_close_mid {
+                                if bonus_tok == eos_id || bonus_tok == eot_id {
+                                    done = true;
+                                } else {
+                                    let was_in_think = a.guard.in_think;
+                                    let mut emit_b = bonus_tok;
+                                    match a.guard.observe(bonus_tok) {
+                                        GuardAction::ForceCloseThink(end_id) => {
+                                            let cut_pos = a.pos;
+                                            let end_txt = a.utf8.push_bytes(&engine.tokenizer.decode_token_bytes(end_id));
+                                            if a.reply_tx.send(Hy41SchedEvent::Token(end_id, end_txt)).is_err() {
+                                                done = true;
+                                            } else {
+                                                match hy41_graceful_close_think(
+                                                    &mut engine, a.slot_id, cut_pos, end_id, a.think_fence_open, &a.params, &mut a.rng,
+                                                ) {
+                                                    Ok((new_pos, ans_tok)) => {
+                                                        a.pos = new_pos;
+                                                        if ans_tok == eos_id || ans_tok == eot_id {
+                                                            done = true;
+                                                        } else {
+                                                            emit_b = ans_tok;
+                                                        }
+                                                    }
+                                                    Err(_) => {
+                                                        emit_b = end_id;
+                                                        a.skip_spec_once = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        GuardAction::ForceStopLoop => {
+                                            done = true;
+                                        }
+                                        GuardAction::Continue => {}
+                                    }
+                                    if !done {
+                                        a.generated += 1;
+                                        let raw_p = a.utf8.push_bytes(&engine.tokenizer.decode_token_bytes(emit_b));
+                                        if was_in_think && a.guard.in_think {
+                                            hy41_update_fence_parity(&mut a.think_fence_open, &mut a.think_fence_tail, &raw_p);
+                                        }
+                                        let (p, hit_stop) = hy41_apply_stop_strings(&mut a.stop_buf, &raw_p, &a.params.stop_strings);
+                                        if (!p.is_empty() || !hit_stop) && a.reply_tx.send(Hy41SchedEvent::Token(emit_b, p)).is_err() {
+                                            done = true;
+                                        } else if hit_stop {
+                                            done = true;
+                                        } else if a.generated >= a.params.max_tokens {
+                                            hit_length = true;
+                                            done = true;
+                                        }
+                                        a.next_tok = emit_b;
+                                    }
+                                }
+                            }
+                            if done || a.pos + 8 >= engine.slot_ctx {
+                                if !done && a.pos + 8 >= engine.slot_ctx { hit_length = true; }
+                                let _ = a.reply_tx.send(Hy41SchedEvent::Done(a.prompt_tokens, a.generated, hit_length));
+                                free_slots.push(a.slot_id);
+                            } else {
+                                next_active.push(a);
+                            }
+                        }
+                        active = next_active;
+                        continue;
+                    }
+                }
+            }
+
+            // Continuous-Batching Multi-Slot Decode Step (B = 1..8 active users simultaneously!)
+            let slot_ids: Vec<usize> = active.iter().map(|a| a.slot_id).collect();
+            let toks: Vec<u32> = active.iter().map(|a| a.next_tok).collect();
+            let positions: Vec<usize> = active.iter().map(|a| a.pos).collect();
+
+            if let Err(e) = engine.forward_batch_decode(&slot_ids, &toks, &positions) {
+                let msg = format!("{}", e);
+                for a in active.drain(..) {
+                    let _ = a.reply_tx.send(Hy41SchedEvent::Error(msg.clone()));
+                    free_slots.push(a.slot_id);
+                }
+                continue;
+            }
+
+            // Sample next token for ALL active users BEFORE any graceful </think> KV injection can touch d_logits[0]
+            let sampled_toks: Vec<qd_core::Result<u32>> = active
+                .iter_mut()
+                .enumerate()
+                .map(|(bi, a)| engine.sample_from_logits_slot(bi, &a.params, &mut a.rng))
+                .collect();
+            let mut next_active = Vec::with_capacity(active.len());
+            for (mut a, tok_res) in active.into_iter().zip(sampled_toks.into_iter()) {
+                a.pos += 1;
+                a.skip_spec_once = false;
+                let tok = match tok_res {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let _ = a.reply_tx.send(Hy41SchedEvent::Error(format!("{}", e)));
+                        free_slots.push(a.slot_id);
+                        continue;
+                    }
+                };
+                if tok == eos_id || tok == eot_id {
+                    let _ = a.reply_tx.send(Hy41SchedEvent::Done(a.prompt_tokens, a.generated, false));
+                    free_slots.push(a.slot_id);
+                    continue;
+                }
+                let was_in_think = a.guard.in_think;
+                let mut emit_t = tok;
+                match a.guard.observe(tok) {
+                    GuardAction::ForceCloseThink(end_id) => {
+                        let cut_pos = a.pos;
+                        let end_txt = a.utf8.push_bytes(&engine.tokenizer.decode_token_bytes(end_id));
+                        if a.reply_tx.send(Hy41SchedEvent::Token(end_id, end_txt)).is_err() {
+                            free_slots.push(a.slot_id);
+                            continue;
+                        }
+                        match hy41_graceful_close_think(
+                            &mut engine, a.slot_id, cut_pos, end_id, a.think_fence_open, &a.params, &mut a.rng,
+                        ) {
+                            Ok((new_pos, ans_tok)) => {
+                                a.pos = new_pos;
+                                if ans_tok == eos_id || ans_tok == eot_id {
+                                    let _ = a.reply_tx.send(Hy41SchedEvent::Done(a.prompt_tokens, a.generated, false));
+                                    free_slots.push(a.slot_id);
+                                    continue;
+                                }
+                                emit_t = ans_tok;
+                            }
+                            Err(_) => {
+                                emit_t = end_id;
+                                a.skip_spec_once = true;
+                            }
+                        }
+                    }
+                    GuardAction::ForceStopLoop => {
+                        let _ = a.reply_tx.send(Hy41SchedEvent::Done(a.prompt_tokens, a.generated, false));
+                        free_slots.push(a.slot_id);
+                        continue;
+                    }
+                    GuardAction::Continue => {}
+                }
+                a.generated += 1;
+                let raw_piece = a.utf8.push_bytes(&engine.tokenizer.decode_token_bytes(emit_t));
+                if was_in_think && a.guard.in_think {
+                    hy41_update_fence_parity(&mut a.think_fence_open, &mut a.think_fence_tail, &raw_piece);
+                }
+                let (piece, hit_stop) = hy41_apply_stop_strings(&mut a.stop_buf, &raw_piece, &a.params.stop_strings);
+                let closed = if !piece.is_empty() || !hit_stop {
+                    a.reply_tx.send(Hy41SchedEvent::Token(emit_t, piece)).is_err()
+                } else {
+                    false
+                };
+                let hit_len = !hit_stop && (a.generated >= a.params.max_tokens || a.pos + 2 >= engine.slot_ctx);
+                if closed || hit_stop || hit_len {
+                    let _ = a.reply_tx.send(Hy41SchedEvent::Done(a.prompt_tokens, a.generated, hit_len));
+                    free_slots.push(a.slot_id);
+                } else {
+                    a.next_tok = emit_t;
+                    next_active.push(a);
+                }
+            }
+            active = next_active;
+        }
+    });
+
+    let handle = Arc::new(Hy41ServerHandle {
+        req_tx: Mutex::new(req_tx),
+        model_name,
+        slot_ctx: max_ctx,
+        num_slots,
+        hot_pct,
+        metrics,
+        dfly2_proposed,
+        dfly2_accepted,
+    });
+    for stream in listener.incoming().flatten() {
+        let h = Arc::clone(&handle);
+        std::thread::spawn(move || {
+            let _ = handle_hy41_conn(stream, h);
+        });
+    }
+    Ok(())
+}
+
+fn handle_hy41_conn(mut stream: TcpStream, h: Arc<Hy41ServerHandle>) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line)? == 0 {
+        return Ok(());
+    }
+    if req_line.len() > 8192 {
+        return write_json(&mut stream, 414, &json_err("Request-URI too long"));
+    }
+    let parts: Vec<&str> = req_line.trim().split_whitespace().collect();
+    if parts.len() < 2 {
+        return write_json(&mut stream, 400, &json_err("Bad request line"));
+    }
+    let method = parts[0];
+    let path = parts[1].split('?').next().unwrap_or(parts[1]);
+    let ph = match parse_headers_rfc9112(&mut reader) {
+        Ok(hdrs) => hdrs,
+        Err((code, msg)) => return write_json(&mut stream, code, &json_err(msg)),
+    };
+    let body = if ph.is_chunked {
+        match read_chunked_body(&mut reader) {
+            Ok(b) => b,
+            Err((code, msg)) => return write_json(&mut stream, code, &json_err(msg)),
+        }
+    } else if let Some(cl) = ph.content_len {
+        let mut b = vec![0u8; cl];
+        if cl > 0 && reader.read_exact(&mut b).is_err() {
+            return write_json(&mut stream, 400, &json_err("Truncated request body"));
+        }
+        b
+    } else {
+        Vec::new()
+    };
+    let _ = stream.set_read_timeout(None);
+
+    if method == "OPTIONS" {
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        stream.write_all(resp.as_bytes())?;
+        return stream.flush();
+    }
+    if method == "GET" && path == "/health" {
+        return write_json(
+            &mut stream,
+            200,
+            &format!(
+                r#"{{"status":"ok","engine":"QiangDong-v1.0.0","model":"{}","slots":{},"slot_ctx":{},"hot_expert_pct":{:.1}}}"#,
+                h.model_name, h.num_slots, h.slot_ctx, h.hot_pct
+            ),
+        );
+    }
+    if method == "GET" && path == "/metrics" {
+        let body_txt = format_hy41_prometheus_metrics(&h);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
+            body_txt.len(), body_txt
+        );
+        stream.write_all(resp.as_bytes())?;
+        return stream.flush();
+    }
+    if method == "GET" && path == "/v1/models" {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        return write_json(
+            &mut stream,
+            200,
+            &format!(
+                r#"{{"object":"list","data":[{{"id":"{}","object":"model","created":{},"owned_by":"qiangdong"}}]}}"#,
+                h.model_name, now
+            ),
+        );
+    }
+    if method == "POST" && path == "/v1/chat/completions" {
+        let body_str = String::from_utf8_lossy(&body);
+        return handle_hy41_openai_chat(&mut stream, &body_str, &h);
+    }
+    if method == "POST" && path == "/v1/messages" {
+        let body_str = String::from_utf8_lossy(&body);
+        return handle_hy41_anthropic_messages(&mut stream, &body_str, &h);
+    }
+    write_json(&mut stream, 404, &json_err("Not found"))
+}
+
+fn handle_hy41_openai_chat(stream: &mut TcpStream, body_str: &str, h: &Hy41ServerHandle) -> std::io::Result<()> {
+    let jv = match JsonValue::parse(body_str) {
+        Ok(v) => v,
+        Err(_) => return write_json(stream, 400, &json_err("Invalid JSON body")),
+    };
+    let is_stream = jv.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let include_usage = jv
+        .get("stream_options")
+        .and_then(|so| so.get("include_usage"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let mut sp = SamplingParams::default();
+    sp.temperature = jv.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    sp.top_p = jv.get("top_p").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+    if let Some(k) = jv.get("top_k").and_then(|v| v.as_u64()) { sp.top_k = k as usize; }
+    if let Some(s) = jv.get("seed").and_then(|v| v.as_u64()) { sp.seed = s; }
+    sp.max_tokens = match extract_optional_max_tokens(&jv) {
+        Ok(Some(m)) => m,
+        Ok(None) => 8192,
+        Err(msg) => return write_json(stream, 400, &json_err(msg)),
+    };
+    sp.stop_strings = parse_stop_strings(jv.get("stop"));
+    let (enable_thinking, think_budget) = hy41_resolve_thinking_config(&jv, sp.max_tokens);
+
+    let (tools_json, tool_hint) = extract_openai_tools_json(&jv);
+    let mut raw_images: Vec<RgbImage> = Vec::new();
+    let mut messages = match jv.get("messages").and_then(|v| v.as_array()) {
+        Some(arr) => match parse_openai_hy41_messages(arr, &mut raw_images) {
+            Ok(m) => m,
+            Err(e) => return write_json(stream, 400, &json_err(&e)),
+        },
+        None => Vec::new(),
+    };
+    if messages.is_empty() {
+        return write_json(stream, 400, &json_err("messages must be a non-empty array"));
+    }
+    inject_tool_choice_hint(&mut messages, tool_hint);
+
+    let _guard = ActiveReqGuard::enter(&h.metrics);
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let req = Hy41SchedRequest { messages, tools_json, images: raw_images, enable_thinking, think_budget, params: sp, reply_tx };
+    if h.req_tx.lock().map(|g| g.send(req)).unwrap_or(Err(mpsc::SendError(Hy41SchedRequest {
+        messages: vec![], tools_json: vec![], images: vec![], enable_thinking: false, think_budget: 0, params: SamplingParams::default(), reply_tx: mpsc::channel().0,
+    }))).is_err() {
+        h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+        return write_json(stream, 503, &json_err("Scheduler unavailable"));
+    }
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let req_id = format!("chatcmpl-qd-{}", now);
+    let first_ev = match reply_rx.recv() {
+        Ok(Hy41SchedEvent::Error(e)) => {
+            h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+            let code = if e.contains("Context") || e.contains("Prompt") || e.contains("exceed") || e.contains("Vision") || e.contains("Image") {
+                400
+            } else {
+                500
+            };
+            return write_json(stream, code, &json_err(&e));
+        }
+        Ok(ev) => ev,
+        Err(_) => {
+            h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+            return write_json(stream, 503, &json_err("Scheduler closed channel"));
+        }
+    };
+
+    if is_stream {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+        stream.write_all(hdr.as_bytes())?;
+        stream.flush()?;
+        let mut in_think = enable_thinking;
+        let mut in_tool_buf = false;
+        let mut tool_buf = String::new();
+        let mut prompt_toks = 0usize;
+        let mut gen_toks = 0usize;
+        let mut finish_reason = "stop";
+        for ev in std::iter::once(first_ev).chain(reply_rx.into_iter()) {
+            match ev {
+                Hy41SchedEvent::Admitted => {}
+                Hy41SchedEvent::Token(tok_id, text) => {
+                    if tok_id == 120_030 || text == "</think:opensource>" { in_think = false; continue; }
+                    if tok_id == 120_029 || text == "<think:opensource>" { in_think = true; continue; }
+                    if text.is_empty() { continue; }
+                    if !in_think {
+                        if in_tool_buf {
+                            tool_buf.push_str(&text);
+                            continue;
+                        }
+                        if text.contains("<tool_calls:opensource>") || text.contains("<tool_call:opensource>") {
+                            in_tool_buf = true;
+                            tool_buf.push_str(&text);
+                            continue;
+                        }
+                    }
+                    let field = if in_think { "reasoning_content" } else { "content" };
+                    let esc = JsonValue::String(text).to_json_string();
+                    let chunk = format!(
+                        "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"{}\":{}}},\"finish_reason\":null}}]}}\n\n",
+                        req_id, now, h.model_name, field, esc
+                    );
+                    if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
+                        return Ok(());
+                    }
+                }
+                Hy41SchedEvent::Done(pt, gt, hit_len) => {
+                    prompt_toks = pt;
+                    gen_toks = gt;
+                    finish_reason = if hit_len { "length" } else { "stop" };
+                    h.metrics.prompt_tokens_total.fetch_add(pt as u64, Ordering::Relaxed);
+                    h.metrics.generation_tokens_total.fetch_add(gt as u64, Ordering::Relaxed);
+                    break;
+                }
+                Hy41SchedEvent::Error(e) => {
+                    h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+                    let line = format!("data: {}\n\ndata: [DONE]\n\n", json_err(&e));
+                    let _ = stream.write_all(line.as_bytes());
+                    let _ = stream.flush();
+                    return Ok(());
+                }
+            }
+        }
+        if !tool_buf.is_empty() {
+            let (prefix, calls) = parse_hy41_tool_calls(&tool_buf);
+            if !prefix.is_empty() {
+                let esc = JsonValue::String(prefix).to_json_string();
+                let chunk = format!(
+                    "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
+                    req_id, now, h.model_name, esc
+                );
+                let _ = stream.write_all(chunk.as_bytes());
+            }
+            if !calls.is_empty() {
+                finish_reason = "tool_calls";
+                for (idx, tc) in calls.iter().enumerate() {
+                    let cid = format!("call_qd_{}_{}", now, idx);
+                    let chunk = format!(
+                        "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{},\"id\":{},\"type\":\"function\",\"function\":{{\"name\":{},\"arguments\":{}}}}}]}},\"finish_reason\":null}}]}}\n\n",
+                        req_id, now, h.model_name, idx,
+                        JsonValue::String(cid).to_json_string(),
+                        JsonValue::String(tc.name.clone()).to_json_string(),
+                        JsonValue::String(tc.args_json.clone()).to_json_string(),
+                    );
+                    let _ = stream.write_all(chunk.as_bytes());
+                }
+            }
+        }
+        let end_chunk = format!(
+            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{}\"}}]}}\n\n",
+            req_id, now, h.model_name, finish_reason
+        );
+        let _ = stream.write_all(end_chunk.as_bytes());
+        if include_usage {
+            let u_chunk = format!(
+                "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
+                req_id, now, h.model_name, prompt_toks, gen_toks, prompt_toks + gen_toks
+            );
+            let _ = stream.write_all(u_chunk.as_bytes());
+        }
+        let _ = stream.write_all(b"data: [DONE]\n\n");
+        let _ = stream.flush();
+        Ok(())
+    } else {
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut in_think = enable_thinking;
+        let mut prompt_toks = 0usize;
+        let mut gen_toks = 0usize;
+        let mut finish_reason = "stop";
+        for ev in std::iter::once(first_ev).chain(reply_rx.into_iter()) {
+            match ev {
+                Hy41SchedEvent::Admitted => {}
+                Hy41SchedEvent::Token(tok_id, text) => {
+                    if tok_id == 120_030 || text == "</think:opensource>" { in_think = false; continue; }
+                    if tok_id == 120_029 || text == "<think:opensource>" { in_think = true; continue; }
+                    if in_think { reasoning.push_str(&text); } else { content.push_str(&text); }
+                }
+                Hy41SchedEvent::Done(pt, gt, hit_len) => {
+                    prompt_toks = pt;
+                    gen_toks = gt;
+                    finish_reason = if hit_len { "length" } else { "stop" };
+                    h.metrics.prompt_tokens_total.fetch_add(pt as u64, Ordering::Relaxed);
+                    h.metrics.generation_tokens_total.fetch_add(gt as u64, Ordering::Relaxed);
+                    break;
+                }
+                Hy41SchedEvent::Error(e) => {
+                    h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+                    return write_json(stream, 500, &json_err(&e));
+                }
+            }
+        }
+        let (clean_content, tool_calls) = parse_hy41_tool_calls(&content);
+        let mut msg_map = BTreeMap::new();
+        msg_map.insert("role".into(), JsonValue::String("assistant".into()));
+        if !reasoning.is_empty() {
+            msg_map.insert("reasoning_content".into(), JsonValue::String(reasoning));
+        }
+        if !tool_calls.is_empty() {
+            finish_reason = "tool_calls";
+            msg_map.insert(
+                "content".into(),
+                if clean_content.is_empty() { JsonValue::Null } else { JsonValue::String(clean_content) },
+            );
+            let tc_arr: Vec<JsonValue> = tool_calls
+                .iter()
+                .enumerate()
+                .map(|(idx, tc)| {
+                    let mut fn_m = BTreeMap::new();
+                    fn_m.insert("name".into(), JsonValue::String(tc.name.clone()));
+                    fn_m.insert("arguments".into(), JsonValue::String(tc.args_json.clone()));
+                    let mut m = BTreeMap::new();
+                    m.insert("id".into(), JsonValue::String(format!("call_qd_{}_{}", now, idx)));
+                    m.insert("type".into(), JsonValue::String("function".into()));
+                    m.insert("function".into(), JsonValue::Object(fn_m));
+                    JsonValue::Object(m)
+                })
+                .collect();
+            msg_map.insert("tool_calls".into(), JsonValue::Array(tc_arr));
+        } else {
+            msg_map.insert("content".into(), JsonValue::String(clean_content));
+        }
+        let msg_json = JsonValue::Object(msg_map).to_json_string();
+        let resp = format!(
+            r#"{{"id":"{}","object":"chat.completion","created":{},"model":"{}","choices":[{{"index":0,"message":{},"finish_reason":"{}"}}],"usage":{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}}}"#,
+            req_id, now, h.model_name, msg_json, finish_reason,
+            prompt_toks, gen_toks, prompt_toks + gen_toks
+        );
+        write_json(stream, 200, &resp)
+    }
+}
+
+fn handle_hy41_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &Hy41ServerHandle) -> std::io::Result<()> {
+    let jv = match JsonValue::parse(body_str) {
+        Ok(v) => v,
+        Err(_) => return write_json(stream, 400, &json_err("Invalid JSON body")),
+    };
+    let is_stream = jv.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut sp = SamplingParams::default();
+    sp.temperature = jv.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    sp.top_p = jv.get("top_p").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+    if let Some(k) = jv.get("top_k").and_then(|v| v.as_u64()) { sp.top_k = k as usize; }
+    if let Some(m) = jv.get("max_tokens").and_then(|v| v.as_u64()) {
+        if m == 0 {
+            return write_json(stream, 400, &json_err("max_tokens must be >= 1"));
+        }
+        sp.max_tokens = m as usize;
+    } else {
+        sp.max_tokens = 8192;
+    }
+    sp.stop_strings = parse_stop_strings(jv.get("stop_sequences"));
+    let enable_thinking = jv
+        .get("thinking")
+        .and_then(|th| th.get("type"))
+        .and_then(|v| v.as_str())
+        .map(|s| s == "enabled")
+        .unwrap_or(false);
+    let think_budget = if enable_thinking {
+        let explicit = jv
+            .get("thinking")
+            .and_then(|th| th.get("budget_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        resolve_hy41_thinking_budget(explicit, sp.max_tokens, "high")
+    } else {
+        0
+    };
+
+    let (tools_json, tool_hint) = extract_anthropic_tools_json(&jv);
+    let mut raw_images: Vec<RgbImage> = Vec::new();
+    let mut messages = match parse_anthropic_hy41_messages(&jv, &mut raw_images) {
+        Ok(m) => m,
+        Err(e) => return write_json(stream, 400, &json_err(&e)),
+    };
+    if messages.is_empty() {
+        return write_json(stream, 400, &json_err("messages must be a non-empty array"));
+    }
+    inject_tool_choice_hint(&mut messages, tool_hint);
+
+    let _guard = ActiveReqGuard::enter(&h.metrics);
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let req = Hy41SchedRequest { messages, tools_json, images: raw_images, enable_thinking, think_budget, params: sp, reply_tx };
+    if h.req_tx.lock().map(|g| g.send(req)).unwrap_or(Err(mpsc::SendError(Hy41SchedRequest {
+        messages: vec![], tools_json: vec![], images: vec![], enable_thinking: false, think_budget: 0, params: SamplingParams::default(), reply_tx: mpsc::channel().0,
+    }))).is_err() {
+        h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+        return write_json(stream, 503, &json_err("Scheduler unavailable"));
+    }
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let msg_id = format!("msg_qd_{}", now);
+    let first_ev = match reply_rx.recv() {
+        Ok(Hy41SchedEvent::Error(e)) => {
+            h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+            let code = if e.contains("Context") || e.contains("Prompt") || e.contains("exceed") || e.contains("Vision") || e.contains("Image") {
+                400
+            } else {
+                500
+            };
+            return write_json(stream, code, &json_err(&e));
+        }
+        Ok(ev) => ev,
+        Err(_) => {
+            h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+            return write_json(stream, 503, &json_err("Scheduler closed channel"));
+        }
+    };
+
+    if is_stream {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+        stream.write_all(hdr.as_bytes())?;
+        let start_ev = format!(
+            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":{},\"type\":\"message\",\"role\":\"assistant\",\"model\":{},\"content\":[],\"stop_reason\":null,\"usage\":{{\"input_tokens\":0,\"output_tokens\":0}}}}}}\n\n",
+            JsonValue::String(msg_id).to_json_string(),
+            JsonValue::String(h.model_name.clone()).to_json_string()
+        );
+        stream.write_all(start_ev.as_bytes())?;
+        stream.flush()?;
+        let mut in_think = enable_thinking;
+        let mut blk_idx = 0usize;
+        let mut open_kind: Option<&'static str> = None;
+        let mut in_tool_buf = false;
+        let mut tool_buf = String::new();
+        let mut prompt_toks = 0usize;
+        let mut gen_toks = 0usize;
+        let mut stop_reason = "end_turn";
+        for ev in std::iter::once(first_ev).chain(reply_rx.into_iter()) {
+            match ev {
+                Hy41SchedEvent::Admitted => {}
+                Hy41SchedEvent::Token(tok_id, text) => {
+                    if tok_id == 120_030 || text == "</think:opensource>" {
+                        in_think = false;
+                        if open_kind == Some("thinking") {
+                            let s = format!("event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{}}}\n\n", blk_idx);
+                            let _ = stream.write_all(s.as_bytes());
+                            blk_idx += 1;
+                            open_kind = None;
+                        }
+                        continue;
+                    }
+                    if tok_id == 120_029 || text == "<think:opensource>" {
+                        in_think = true;
+                        continue;
+                    }
+                    if text.is_empty() { continue; }
+                    if !in_think {
+                        if in_tool_buf {
+                            tool_buf.push_str(&text);
+                            continue;
+                        }
+                        if text.contains("<tool_calls:opensource>") || text.contains("<tool_call:opensource>") {
+                            in_tool_buf = true;
+                            tool_buf.push_str(&text);
+                            continue;
+                        }
+                    }
+                    let want = if in_think { "thinking" } else { "text" };
+                    if open_kind != Some(want) {
+                        if open_kind.is_some() {
+                            let s = format!("event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{}}}\n\n", blk_idx);
+                            if stream.write_all(s.as_bytes()).is_err() { return Ok(()); }
+                            blk_idx += 1;
+                        }
+                        let start_blk = if want == "thinking" {
+                            format!("event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{},\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}}}}\n\n", blk_idx)
+                        } else {
+                            format!("event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n", blk_idx)
+                        };
+                        if stream.write_all(start_blk.as_bytes()).is_err() { return Ok(()); }
+                        open_kind = Some(want);
+                    }
+                    let mut delta = BTreeMap::new();
+                    if want == "thinking" {
+                        delta.insert("type".into(), JsonValue::String("thinking_delta".into()));
+                        delta.insert("thinking".into(), JsonValue::String(text));
+                    } else {
+                        delta.insert("type".into(), JsonValue::String("text_delta".into()));
+                        delta.insert("text".into(), JsonValue::String(text));
+                    }
+                    let mut root = BTreeMap::new();
+                    root.insert("type".into(), JsonValue::String("content_block_delta".into()));
+                    root.insert("index".into(), JsonValue::Number(blk_idx as f64));
+                    root.insert("delta".into(), JsonValue::Object(delta));
+                    let line = format!("event: content_block_delta\ndata: {}\n\n", JsonValue::Object(root).to_json_string());
+                    if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
+                        return Ok(());
+                    }
+                }
+                Hy41SchedEvent::Done(pt, gt, hit_len) => {
+                    prompt_toks = pt;
+                    gen_toks = gt;
+                    stop_reason = if hit_len { "max_tokens" } else { "end_turn" };
+                    h.metrics.prompt_tokens_total.fetch_add(pt as u64, Ordering::Relaxed);
+                    h.metrics.generation_tokens_total.fetch_add(gt as u64, Ordering::Relaxed);
+                    break;
+                }
+                Hy41SchedEvent::Error(e) => {
+                    h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+                    let err_ev = format!("event: error\ndata: {}\n\n", json_err(&e));
+                    let _ = stream.write_all(err_ev.as_bytes());
+                    let _ = stream.flush();
+                    return Ok(());
+                }
+            }
+        }
+        if open_kind.is_some() {
+            let s = format!("event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{}}}\n\n", blk_idx);
+            let _ = stream.write_all(s.as_bytes());
+            blk_idx += 1;
+        }
+        if !tool_buf.is_empty() {
+            let (prefix, calls) = parse_hy41_tool_calls(&tool_buf);
+            if !prefix.is_empty() {
+                let ps = format!(
+                    "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\nevent: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"text_delta\",\"text\":{}}}}}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{}}}\n\n",
+                    blk_idx, blk_idx, JsonValue::String(prefix).to_json_string(), blk_idx
+                );
+                let _ = stream.write_all(ps.as_bytes());
+                blk_idx += 1;
+            }
+            if !calls.is_empty() {
+                stop_reason = "tool_use";
+                for (i, tc) in calls.iter().enumerate() {
+                    let tid = format!("toolu_qd_{}_{}", now, i);
+                    let ev_s = format!(
+                        "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{},\"content_block\":{{\"type\":\"tool_use\",\"id\":{},\"name\":{},\"input\":{{}}}}}}\n\nevent: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{}}}}}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{}}}\n\n",
+                        blk_idx,
+                        JsonValue::String(tid).to_json_string(),
+                        JsonValue::String(tc.name.clone()).to_json_string(),
+                        blk_idx,
+                        JsonValue::String(tc.args_json.clone()).to_json_string(),
+                        blk_idx,
+                    );
+                    let _ = stream.write_all(ev_s.as_bytes());
+                    blk_idx += 1;
+                }
+            }
+        }
+        let fin = format!(
+            "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{}\"}},\"usage\":{{\"input_tokens\":{},\"output_tokens\":{}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n",
+            stop_reason, prompt_toks, gen_toks
+        );
+        let _ = stream.write_all(fin.as_bytes());
+        let _ = stream.flush();
+        Ok(())
+    } else {
+        let mut reasoning = String::new();
+        let mut full_text = String::new();
+        let mut in_think = enable_thinking;
+        let mut prompt_toks = 0usize;
+        let mut gen_toks = 0usize;
+        let mut stop_reason = "end_turn";
+        for ev in std::iter::once(first_ev).chain(reply_rx.into_iter()) {
+            match ev {
+                Hy41SchedEvent::Admitted => {}
+                Hy41SchedEvent::Token(tok_id, text) => {
+                    if tok_id == 120_030 || text == "</think:opensource>" { in_think = false; continue; }
+                    if tok_id == 120_029 || text == "<think:opensource>" { in_think = true; continue; }
+                    if in_think { reasoning.push_str(&text); } else { full_text.push_str(&text); }
+                }
+                Hy41SchedEvent::Done(pt, gt, hit_len) => {
+                    prompt_toks = pt;
+                    gen_toks = gt;
+                    stop_reason = if hit_len { "max_tokens" } else { "end_turn" };
+                    h.metrics.prompt_tokens_total.fetch_add(pt as u64, Ordering::Relaxed);
+                    h.metrics.generation_tokens_total.fetch_add(gt as u64, Ordering::Relaxed);
+                    break;
+                }
+                Hy41SchedEvent::Error(e) => {
+                    h.metrics.requests_error_total.fetch_add(1, Ordering::Relaxed);
+                    return write_json(stream, 500, &json_err(&e));
+                }
+            }
+        }
+        let (clean_text, calls) = parse_hy41_tool_calls(&full_text);
+        let mut content_blocks = Vec::new();
+        if !reasoning.is_empty() {
+            let mut blk = BTreeMap::new();
+            blk.insert("type".into(), JsonValue::String("thinking".into()));
+            blk.insert("thinking".into(), JsonValue::String(reasoning));
+            content_blocks.push(JsonValue::Object(blk));
+        }
+        if !clean_text.is_empty() || (calls.is_empty() && content_blocks.is_empty()) {
+            let mut blk = BTreeMap::new();
+            blk.insert("type".into(), JsonValue::String("text".into()));
+            blk.insert("text".into(), JsonValue::String(clean_text));
+            content_blocks.push(JsonValue::Object(blk));
+        }
+        if !calls.is_empty() {
+            stop_reason = "tool_use";
+            for (i, tc) in calls.iter().enumerate() {
+                let mut blk = BTreeMap::new();
+                blk.insert("type".into(), JsonValue::String("tool_use".into()));
+                blk.insert("id".into(), JsonValue::String(format!("toolu_qd_{}_{}", now, i)));
+                blk.insert("name".into(), JsonValue::String(tc.name.clone()));
+                blk.insert("input".into(), tc.args_obj.clone());
+                content_blocks.push(JsonValue::Object(blk));
+            }
+        }
+        let mut usage = BTreeMap::new();
+        usage.insert("input_tokens".into(), JsonValue::Number(prompt_toks as f64));
+        usage.insert("output_tokens".into(), JsonValue::Number(gen_toks as f64));
+        let mut root = BTreeMap::new();
+        root.insert("id".into(), JsonValue::String(msg_id));
+        root.insert("type".into(), JsonValue::String("message".into()));
+        root.insert("role".into(), JsonValue::String("assistant".into()));
+        root.insert("model".into(), JsonValue::String(h.model_name.clone()));
+        root.insert("content".into(), JsonValue::Array(content_blocks));
+        root.insert("stop_reason".into(), JsonValue::String(stop_reason.into()));
+        root.insert("usage".into(), JsonValue::Object(usage));
+        write_json(stream, 200, &JsonValue::Object(root).to_json_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn test_hy41_native_tool_call_parsing_and_schemas() {
+        let raw = "Let me check that.<tool_calls:opensource><tool_call:opensource>run_shell<arg_key:opensource>command</arg_key:opensource><arg_value:opensource>ls -la</arg_value:opensource><arg_key:opensource>timeout</arg_key:opensource><arg_value:opensource>30</arg_value:opensource><arg_key:opensource>strict</arg_key:opensource><arg_value:opensource>true</arg_value:opensource></tool_call:opensource><tool_call:opensource>browser_click<arg_key:opensource>selector</arg_key:opensource><arg_value:opensource>#retry-btn</arg_value:opensource></tool_call:opensource></tool_calls:opensource>";
+        let (prefix, calls) = parse_hy41_tool_calls(raw);
+        assert_eq!(prefix, "Let me check that.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "run_shell");
+        assert_eq!(calls[0].args_obj.get("command").and_then(|v| v.as_str()), Some("ls -la"));
+        assert_eq!(calls[0].args_obj.get("timeout").and_then(|v| v.as_u64()), Some(30));
+        assert_eq!(calls[0].args_obj.get("strict").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(calls[1].name, "browser_click");
+        assert_eq!(calls[1].args_obj.get("selector").and_then(|v| v.as_str()), Some("#retry-btn"));
+
+        let anth = JsonValue::parse(r#"{"tools":[{"name":"browser_open","description":"Open URL","input_schema":{"type":"object","properties":{"url":{"type":"string"}}}}],"tool_choice":{"type":"tool","name":"browser_open"}}"#).unwrap();
+        let (tjs, hint) = extract_anthropic_tools_json(&anth);
+        assert_eq!(tjs.len(), 1);
+        assert!(tjs[0].contains("\"parameters\""));
+        assert!(hint.unwrap().contains("browser_open"));
+
+        // Safety: max_tokens-truncated incomplete tool_call must NOT emit corrupted half-command!
+        let trunc = "<tool_calls:opensource><tool_call:opensource>run_shell<arg_key:opensource>command</arg_key:opensource><arg_value:opensource>rm -rf /tmp/unfin";
+        let (_, tcalls) = parse_hy41_tool_calls(trunc);
+        assert!(tcalls.is_empty());
+    }
+
+    #[test]
+    fn test_hy41_stop_strings_and_thinking_flags() {
+        let mut acc = String::new();
+        let stops = vec!["END".to_string(), "\n\n".to_string()];
+        let (p1, h1) = hy41_apply_stop_strings(&mut acc, "Hello E", &stops);
+        assert_eq!(p1, "Hello E");
+        assert!(!h1);
+        let (p2, h2) = hy41_apply_stop_strings(&mut acc, "ND world", &stops);
+        assert_eq!(p2, "");
+        assert!(h2);
+
+        let mut acc2 = String::new();
+        let (p3, h3) = hy41_apply_stop_strings(&mut acc2, "val=1610END!", &stops);
+        assert_eq!(p3, "val=1610");
+        assert!(h3);
+
+        let j1 = JsonValue::parse(r#"{"chat_template_kwargs":{"enable_thinking":false}}"#).unwrap();
+        assert!(!hy41_resolve_enable_thinking(&j1));
+        let j2 = JsonValue::parse(r#"{"reasoning_effort":"none","enable_thinking":true}"#).unwrap();
+        assert!(!hy41_resolve_enable_thinking(&j2));
+        let j3 = JsonValue::parse(r#"{"chat_template_kwargs":{"enable_thinking":null},"enable_thinking":false}"#).unwrap();
+        assert!(!hy41_resolve_enable_thinking(&j3));
+        let j4 = JsonValue::parse(r#"{}"#).unwrap();
+        assert!(hy41_resolve_enable_thinking(&j4));
+    }
+
+    #[test]
+    fn test_rfc9112_header_smuggling_rejected() {
+        // Space before colon
+        let mut r = Cursor::new(b"Content-Length : 5\r\n\r\n");
+        assert_eq!(parse_headers_rfc9112(&mut r).unwrap_err().0, 400);
+
+        // obs-fold leading space
+        let mut r = Cursor::new(b"X-Test: a\r\n b\r\n\r\n");
+        assert_eq!(parse_headers_rfc9112(&mut r).unwrap_err().0, 400);
+
+        // Duplicate Content-Length
+        let mut r = Cursor::new(b"Content-Length: 5\r\nContent-Length: 5\r\n\r\n");
+        assert_eq!(parse_headers_rfc9112(&mut r).unwrap_err().0, 400);
+
+        // Invalid non-numeric Content-Length -> 400 (not 413!)
+        let mut r = Cursor::new(b"Content-Length: abc\r\n\r\n");
+        assert_eq!(parse_headers_rfc9112(&mut r).unwrap_err().0, 400);
+
+        // Conflicting CL + TE
+        let mut r = Cursor::new(b"Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n");
+        assert_eq!(parse_headers_rfc9112(&mut r).unwrap_err().0, 400);
+
+        // Valid chunked
+        let mut r = Cursor::new(b"Host: localhost\r\nTransfer-Encoding: chunked\r\n\r\n");
+        let ph = parse_headers_rfc9112(&mut r).unwrap();
+        assert!(ph.is_chunked && ph.content_len.is_none());
+    }
+
+    #[test]
+    fn test_chunked_body_and_trailer_validation() {
+        let mut r = Cursor::new(b"5\r\nhello\r\n6\r\n world\r\n0\r\nX-Check: ok\r\n\r\n");
+        assert_eq!(read_chunked_body(&mut r).unwrap(), b"hello world");
+
+        let mut bad_trailer = Cursor::new(b"0\r\nBad Trailer : 1\r\n\r\n");
+        assert_eq!(read_chunked_body(&mut bad_trailer).unwrap_err().0, 400);
+    }
+
+    #[test]
+    fn test_null_max_tokens_alias_fallback() {
+        let req = JsonValue::parse(r#"{"max_completion_tokens": null, "max_tokens": 128}"#).unwrap();
+        assert_eq!(extract_optional_max_tokens(&req).unwrap(), Some(128));
+
+        let req2 = JsonValue::parse(r#"{"max_completion_tokens": 64, "max_tokens": 128}"#).unwrap();
+        assert_eq!(extract_optional_max_tokens(&req2).unwrap(), Some(64));
+
+        let req3 = JsonValue::parse(r#"{"max_tokens": 0}"#).unwrap();
+        assert!(extract_optional_max_tokens(&req3).is_err());
+    }
+
+    #[test]
+    fn test_dual_model_zero_vram_routing() {
+        assert_eq!(
+            resolve_dual_model_cv(Some("qwen-stock"), "qwen", 1.2),
+            ("qwen-stock".into(), Some(0.0))
+        );
+        assert_eq!(
+            resolve_dual_model_cv(Some("qwen-steered"), "qwen", 1.2),
+            ("qwen-steered".into(), Some(1.2))
+        );
+        assert_eq!(
+            resolve_dual_model_cv(Some("qwen"), "qwen", 1.2),
+            ("qwen".into(), None)
+        );
+        assert_eq!(
+            resolve_dual_model_cv(None, "qwen", 0.0),
+            ("qwen".into(), None)
+        );
+    }
+}

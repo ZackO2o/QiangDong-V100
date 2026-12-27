@@ -1,0 +1,31 @@
+# Build artifacts
+/target/
+/build/
+**/*.o
+**/*.a
+**/*.so
+**/*.dll
+**/*.exe
+**/*.pdb
+Cargo.lock
+
+# Models & Weights
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+
+# Logs, temp files & OS clutter
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+.env
+*token*
+*.pem
+*.key
