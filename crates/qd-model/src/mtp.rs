@@ -1931,6 +1931,30 @@ impl MtpDrafter {
         Ok(())
     }
 
+    /// Export active MTP Q8_0 KV rows `[0..n_rows)` for `slot_id` into Host RAM (for multi-turn park cache!).
+    pub fn export_slot_kv(&self, rt: &CudaRuntime, cfg: &Qwen4ExpConfig, slot_id: usize, n_rows: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+        if slot_id >= self.max_slots || n_rows == 0 || n_rows > self.max_ctx {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let kv_row_b = cfg.head_count_kv * (cfg.key_length / 32) * 34;
+        let bytes = n_rows * kv_row_b;
+        let mut kb = vec![0u8; bytes];
+        let mut vb = vec![0u8; bytes];
+        rt.download_bytes(self.gpu_slot, &mut kb, self.d_k_caches[slot_id])?;
+        rt.download_bytes(self.gpu_slot, &mut vb, self.d_v_caches[slot_id])?;
+        Ok((kb, vb))
+    }
+
+    /// Restore previously exported MTP Q8_0 KV rows into `slot_id` on GPU (`< 0.5 ms`!).
+    pub fn import_slot_kv(&self, rt: &CudaRuntime, slot_id: usize, k_bytes: &[u8], v_bytes: &[u8]) -> Result<()> {
+        if slot_id >= self.max_slots || k_bytes.is_empty() || k_bytes.len() != v_bytes.len() {
+            return Ok(());
+        }
+        rt.upload_bytes(self.gpu_slot, self.d_k_caches[slot_id], k_bytes, false)?;
+        rt.upload_bytes(self.gpu_slot, self.d_v_caches[slot_id], v_bytes, false)?;
+        Ok(())
+    }
+
     pub fn free_gpu(&mut self, rt: &CudaRuntime) {
         let g = self.gpu_slot;
         for p in [

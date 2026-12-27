@@ -170,8 +170,8 @@ QdRuntimeHandle* qd_runtime_init(int num_gpus, const int* gpu_ids) {
         cudaSetDevice(gpu_ids[i]);
         cudaMalloc(&rt->d_attn_split_o[i],  8ULL * 24ULL * 80ULL * 256ULL * sizeof(float));
         cudaMalloc(&rt->d_attn_split_ml[i], 2ULL * 8ULL * 24ULL * 80ULL * sizeof(float));
-        cudaMalloc(&rt->d_argmax_vals[i],   288ULL * sizeof(float));
-        cudaMalloc(&rt->d_argmax_idxs[i],   288ULL * sizeof(uint32_t));
+        cudaMalloc(&rt->d_argmax_vals[i],   20480ULL * sizeof(float));
+        cudaMalloc(&rt->d_argmax_idxs[i],   16384ULL * sizeof(uint32_t));
     }
 
     // Attempt P2P enable for dual-GPU

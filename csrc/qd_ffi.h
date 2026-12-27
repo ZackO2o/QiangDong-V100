@@ -1552,6 +1552,43 @@ int qd_hy41_mask_tool_logits_f32(
     float* logits, int n_rows, int vocab_size
 );
 
+// Lossless Volta sm_70 Acceleration:
+// 1. Fused Mixed IQ4_XS Gate + Q4_K Up + SiLU SharedExpert (M = 1..8, leaves Q8_1 x live for Router reuse!)
+int qd_shexp_mt_gate_up_silu_iq4xs_q4k(
+    QdRuntimeHandle* rt, int gpu_slot,
+    const void* w_gate_iq4xs, const void* w_up_q4k,
+    const float* x_gpu, float* act_out,
+    int M, int H, int FFN
+);
+
+// 2. Load-time F32 -> 128-bit Q8_0_SOA GPU converter (Router ffn_gate_inp.weight -> Volta __dp4a!)
+int qd_f32_to_q8_0_soa(
+    QdRuntimeHandle* rt, int gpu_slot,
+    const float* src_f32_gpu, void* dst_soa_gpu,
+    int N, int K
+);
+
+// 3. GPU-Side Top-64 Exact-Full-V-LSE Stateless Gumbel-Max Batch Sampler (80 B PCIe readback, CUDA-Graph safe!)
+typedef struct QdSampleMeta {
+    float    inv_temp[24]; // <= 0.0f => exact greedy argmax
+    float    top_p[24];
+    int32_t  top_k[24];
+    uint64_t seed[24];
+    uint64_t abs_pos[24];
+} QdSampleMeta;
+
+int qd_sample_batch_gumbel_launch(
+    QdRuntimeHandle* rt, int gpu_slot,
+    const float* logits_gpu,
+    const QdSampleMeta* d_sample_meta,
+    int M, int V
+);
+
+int qd_sample_batch_gumbel_readback(
+    QdRuntimeHandle* rt, int gpu_slot,
+    int M, uint32_t* out_idxs_host
+);
+
 #ifdef __cplusplus
 }
 #endif

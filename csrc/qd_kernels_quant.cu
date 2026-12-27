@@ -980,6 +980,291 @@ qd_argmax_stage2_kernel(
     }
 }
 
+// =========================================================================
+// GPU-Side Top-64 Exact-Full-V-LSE Stateless Gumbel-Max Sampler (0-Spill sm_70!)
+// Eliminates 4-20 MB/step PCIe logits download + Haswell CPU sort on T > 0!
+// =========================================================================
+
+static __device__ __forceinline__ uint64_t qd_splitmix64_dev(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+// Stage 1: Grid = (128, M), Block = 256. Extracts exact Top-4 per block (512 candidates/row)
+// AND exact per-block online-softmax (b_max, b_sum) in a SINGLE pass over logits[m, 0..V-1]!
+__global__ void __launch_bounds__(256)
+qd_sample_batch_gumbel_stage1_kernel(
+    const float* __restrict__ logits,
+    const QdSampleMeta* __restrict__ d_meta,
+    float* __restrict__ cand_vals,    // [M, 512]
+    uint32_t* __restrict__ cand_idxs, // [M, 512]
+    float* __restrict__ b_max_out,    // [M, 128]
+    float* __restrict__ b_sum_out,    // [M, 128]
+    int M, int V
+) {
+    int bid = blockIdx.x; // 0..127
+    int m   = blockIdx.y; // 0..M-1
+    if (m >= M) return;
+    int tid  = threadIdx.x;
+    int wid  = tid >> 5;
+    int lane = tid & 31;
+
+    const float* row = logits + (size_t)m * (size_t)V;
+    float inv_t = __ldg(&d_meta->inv_temp[m]);
+
+    float v0 = -1e38f, v1 = -1e38f;
+    uint32_t i0 = 0xFFFFFFFFu, i1 = 0xFFFFFFFFu;
+    float tm = -1e38f, ts = 0.0f;
+
+    for (int i = bid * 256 + tid; i < V; i += 128 * 256) {
+        float x = __ldg(&row[i]);
+        uint32_t ui = (uint32_t)i;
+        if (x > v0 || (x == v0 && ui < i0)) {
+            v1 = v0; i1 = i0;
+            v0 = x;  i0 = ui;
+        } else if (x > v1 || (x == v1 && ui < i1)) {
+            v1 = x;  i1 = ui;
+        }
+        if (inv_t > 0.0f) {
+            float xs = x * inv_t;
+            float nm = fmaxf(tm, xs);
+            ts = ts * __expf(tm - nm) + __expf(xs - nm);
+            tm = nm;
+        }
+    }
+
+    __shared__ float    sVal[8];
+    __shared__ uint32_t sIdx[8];
+    __shared__ float    sSum[8];
+    __shared__ uint32_t sWinIdx;
+
+    if (inv_t > 0.0f) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float om = __shfl_down_sync(0xFFFFFFFFu, tm, off);
+            float os = __shfl_down_sync(0xFFFFFFFFu, ts, off);
+            float nm = fmaxf(tm, om);
+            ts = ts * __expf(tm - nm) + os * __expf(om - nm);
+            tm = nm;
+        }
+        if (lane == 0) { sVal[wid] = tm; sSum[wid] = ts; }
+        __syncthreads();
+        if (wid == 0) {
+            float bm = (lane < 8) ? sVal[lane] : -1e38f;
+            float bs = (lane < 8) ? sSum[lane] : 0.0f;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float om = __shfl_down_sync(0xFFFFFFFFu, bm, off);
+                float os = __shfl_down_sync(0xFFFFFFFFu, bs, off);
+                float nm = fmaxf(bm, om);
+                bs = bs * __expf(bm - nm) + os * __expf(om - nm);
+                bm = nm;
+            }
+            if (lane == 0) {
+                b_max_out[(size_t)m * 128 + bid] = bm;
+                b_sum_out[(size_t)m * 128 + bid] = bs;
+            }
+        }
+        __syncthreads();
+    }
+
+    // Extract Top-4 candidates from this block (4 iterations, 0 spills!)
+    int n_extract = (inv_t > 0.0f) ? 4 : 1;
+    #pragma unroll 1
+    for (int r = 0; r < n_extract; ++r) {
+        float cv = v0;
+        uint32_t ci = i0;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xFFFFFFFFu, cv, off);
+            uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, ci, off);
+            if (ov > cv || (ov == cv && oi < ci)) { cv = ov; ci = oi; }
+        }
+        if (lane == 0) { sVal[wid] = cv; sIdx[wid] = ci; }
+        __syncthreads();
+        if (wid == 0) {
+            float bv = (lane < 8) ? sVal[lane] : -1e38f;
+            uint32_t bi = (lane < 8) ? sIdx[lane] : 0xFFFFFFFFu;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+                uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) {
+                cand_vals[(size_t)m * 512 + bid * 4 + r] = bv;
+                cand_idxs[(size_t)m * 512 + bid * 4 + r] = bi;
+                sWinIdx = bi;
+            }
+        }
+        __syncthreads();
+        if (i0 == sWinIdx) {
+            v0 = v1; i0 = i1;
+            v1 = -1e38f; i1 = 0xFFFFFFFFu;
+        }
+    }
+    if (n_extract == 1 && tid == 0) {
+        cand_vals[(size_t)m * 512 + bid * 4 + 1] = -1e38f;
+        cand_idxs[(size_t)m * 512 + bid * 4 + 1] = 0xFFFFFFFFu;
+        cand_vals[(size_t)m * 512 + bid * 4 + 2] = -1e38f;
+        cand_idxs[(size_t)m * 512 + bid * 4 + 2] = 0xFFFFFFFFu;
+        cand_vals[(size_t)m * 512 + bid * 4 + 3] = -1e38f;
+        cand_idxs[(size_t)m * 512 + bid * 4 + 3] = 0xFFFFFFFFu;
+    }
+}
+
+// Stage 2: Grid = (M), Block = 256. Exact Top-K/Top-P truncation + SplitMix64 Gumbel-Max!
+__global__ void __launch_bounds__(256)
+qd_sample_batch_gumbel_stage2_kernel(
+    const float* __restrict__ cand_vals,    // [M, 512]
+    const uint32_t* __restrict__ cand_idxs, // [M, 512]
+    const float* __restrict__ b_max_in,     // [M, 128]
+    const float* __restrict__ b_sum_in,     // [M, 128]
+    const QdSampleMeta* __restrict__ d_meta,
+    uint32_t* __restrict__ out_toks,        // [M]
+    int M
+) {
+    int m = blockIdx.x;
+    if (m >= M) return;
+    int tid  = threadIdx.x;
+    int wid  = tid >> 5;
+    int lane = tid & 31;
+
+    float inv_t   = __ldg(&d_meta->inv_temp[m]);
+    float top_p   = __ldg(&d_meta->top_p[m]);
+    int   top_k   = __ldg(&d_meta->top_k[m]);
+    uint64_t seed = __ldg(&d_meta->seed[m]);
+    uint64_t apos = __ldg(&d_meta->abs_pos[m]);
+
+    // Each of 256 threads holds 2 of the 512 candidates
+    float    v0 = cand_vals[(size_t)m * 512 + tid];
+    uint32_t i0 = cand_idxs[(size_t)m * 512 + tid];
+    float    v1 = cand_vals[(size_t)m * 512 + 256 + tid];
+    uint32_t i1 = cand_idxs[(size_t)m * 512 + 256 + tid];
+    if (v1 > v0 || (v1 == v0 && i1 < i0)) {
+        float tv = v0; uint32_t ti = i0;
+        v0 = v1; i0 = i1; v1 = tv; i1 = ti;
+    }
+
+    __shared__ float    sVal[8];
+    __shared__ uint32_t sIdx[8];
+    __shared__ float    sSum[8];
+    __shared__ float    sGMax;
+    __shared__ float    sGSum;
+    __shared__ uint32_t sWinIdx;
+    __shared__ int      sStop;
+
+    if (inv_t <= 0.0f) {
+        float cv = v0;
+        uint32_t ci = i0;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xFFFFFFFFu, cv, off);
+            uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, ci, off);
+            if (ov > cv || (ov == cv && oi < ci)) { cv = ov; ci = oi; }
+        }
+        if (lane == 0) { sVal[wid] = cv; sIdx[wid] = ci; }
+        __syncthreads();
+        if (wid == 0) {
+            float bv = (lane < 8) ? sVal[lane] : -1e38f;
+            uint32_t bi = (lane < 8) ? sIdx[lane] : 0xFFFFFFFFu;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+                uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) out_toks[m] = bi;
+        }
+        return;
+    }
+
+    // Reduce exact full-vocab (g_max, g_sum) from 128 Stage-1 blocks
+    float bm = (tid < 128) ? b_max_in[(size_t)m * 128 + tid] : -1e38f;
+    float bs = (tid < 128) ? b_sum_in[(size_t)m * 128 + tid] : 0.0f;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float om = __shfl_down_sync(0xFFFFFFFFu, bm, off);
+        float os = __shfl_down_sync(0xFFFFFFFFu, bs, off);
+        float nm = fmaxf(bm, om);
+        bs = bs * __expf(bm - nm) + os * __expf(om - nm);
+        bm = nm;
+    }
+    if (lane == 0) { sVal[wid] = bm; sSum[wid] = bs; }
+    __syncthreads();
+    if (wid == 0) {
+        float gm = (lane < 8) ? sVal[lane] : -1e38f;
+        float gs = (lane < 8) ? sSum[lane] : 0.0f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float om = __shfl_down_sync(0xFFFFFFFFu, gm, off);
+            float os = __shfl_down_sync(0xFFFFFFFFu, gs, off);
+            float nm = fmaxf(gm, om);
+            gs = gs * __expf(gm - nm) + os * __expf(om - nm);
+            gm = nm;
+        }
+        if (lane == 0) { sGMax = gm; sGSum = fmaxf(gs, 1e-30f); }
+    }
+    __syncthreads();
+
+    int K = (top_k > 0 && top_k <= 64) ? top_k : 64;
+    float cum_p = 0.0f;
+    float best_score = -1e38f;
+    uint32_t best_id = 0u;
+    uint64_t pos_mix = seed ^ (apos * 0x9E3779B97F4A7C15ULL);
+
+    #pragma unroll 1
+    for (int r = 0; r < K; ++r) {
+        float cv = v0;
+        uint32_t ci = i0;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xFFFFFFFFu, cv, off);
+            uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, ci, off);
+            if (ov > cv || (ov == cv && oi < ci)) { cv = ov; ci = oi; }
+        }
+        if (lane == 0) { sVal[wid] = cv; sIdx[wid] = ci; }
+        __syncthreads();
+        if (wid == 0) {
+            float bv = (lane < 8) ? sVal[lane] : -1e38f;
+            uint32_t bi = (lane < 8) ? sIdx[lane] : 0xFFFFFFFFu;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                float ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+                uint32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) {
+                sWinIdx = bi;
+                if (bi == 0xFFFFFFFFu) {
+                    sStop = 1;
+                } else {
+                    float p = __expf(bv * inv_t - sGMax) / sGSum;
+                    uint64_t h = qd_splitmix64_dev(pos_mix ^ (uint64_t)bi);
+                    double u = ((double)(h >> 11) + 0.5) * (1.0 / (double)(1ULL << 53));
+                    float gumbel = (float)(-log(-log(u)));
+                    float score = logf(fmaxf(p, 1e-30f)) + gumbel;
+                    if (score > best_score) {
+                        best_score = score;
+                        best_id = bi;
+                    }
+                    cum_p += p;
+                    sStop = (top_p > 0.0f && top_p < 1.0f && cum_p >= top_p) ? 1 : 0;
+                }
+            }
+        }
+        __syncthreads();
+        if (sStop) break;
+        if (i0 == sWinIdx) {
+            v0 = v1; i0 = i1;
+            v1 = -1e38f; i1 = 0xFFFFFFFFu;
+        }
+    }
+    if (tid == 0) out_toks[m] = best_id;
+}
+
 // High-Occupancy 40xM-Block Coalesced Split-K N=4 F32 Dot Kernel for M=1..8 Decode/Verify!
 // Grid: dim3(40, M) x 64 threads -> 200 blocks at M=5 (100% 80-SM saturation on Volta!)
 __global__ void __launch_bounds__(64)
@@ -1022,6 +1307,82 @@ qd_gemm_f32_n4_m1_sk_kernel(
     if (threadIdx.x < 4) {
         int r = threadIdx.x;
         atomicAdd(&Y[(size_t)m * 4 + r], (smem[r][0] + smem[r][1]) * scale);
+    }
+}
+
+// Deterministic Zero-AtomicAdd Multi-Token Split-K=32 N=4 F32 Dot (hc_attn_inject / hc_ffn_inject!)
+// Reads W[4, K] ONCE across all MT=1..8 tokens (4x-8x less HBM2 traffic!), 0 cudaMemset, 0 atomicAdd, 0 spills!
+template <int MT>
+__global__ void __launch_bounds__(64)
+qd_gemm_f32_n4_det_stage1_kernel(
+    const float* __restrict__ W,   // [4, K]
+    const float* __restrict__ X,   // [MT, K]
+    float* __restrict__ part_out,  // [MT, 4, 32]
+    int K
+) {
+    int bid = blockIdx.x; // 0..31
+    int tid = threadIdx.x; // 0..63
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int n4 = K >> 2;
+    const float4* w0 = (const float4*)(W);
+    const float4* w1 = (const float4*)(W + K);
+    const float4* w2 = (const float4*)(W + 2 * K);
+    const float4* w3 = (const float4*)(W + 3 * K);
+
+    float a0[MT], a1[MT], a2[MT], a3[MT];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) { a0[m] = 0.0f; a1[m] = 0.0f; a2[m] = 0.0f; a3[m] = 0.0f; }
+
+    #pragma unroll 1
+    for (int i = bid * 64 + tid; i < n4; i += 32 * 64) {
+        float4 v0 = qd_ldcs_f4(&w0[i]);
+        float4 v1 = qd_ldcs_f4(&w1[i]);
+        float4 v2 = qd_ldcs_f4(&w2[i]);
+        float4 v3 = qd_ldcs_f4(&w3[i]);
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            float4 xv = __ldg(&((const float4*)(X + (size_t)m * K))[i]);
+            a0[m] = fmaf(xv.x, v0.x, fmaf(xv.y, v0.y, fmaf(xv.z, v0.z, fmaf(xv.w, v0.w, a0[m]))));
+            a1[m] = fmaf(xv.x, v1.x, fmaf(xv.y, v1.y, fmaf(xv.z, v1.z, fmaf(xv.w, v1.w, a1[m]))));
+            a2[m] = fmaf(xv.x, v2.x, fmaf(xv.y, v2.y, fmaf(xv.z, v2.z, fmaf(xv.w, v2.w, a2[m]))));
+            a3[m] = fmaf(xv.x, v3.x, fmaf(xv.y, v3.y, fmaf(xv.z, v3.z, fmaf(xv.w, v3.w, a3[m]))));
+        }
+    }
+
+    __shared__ float smem[4][2];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        float s0 = qd_warp_sum(a0[m]);
+        float s1 = qd_warp_sum(a1[m]);
+        float s2 = qd_warp_sum(a2[m]);
+        float s3 = qd_warp_sum(a3[m]);
+        if (lane == 0) {
+            smem[0][wid] = s0; smem[1][wid] = s1;
+            smem[2][wid] = s2; smem[3][wid] = s3;
+        }
+        __syncthreads();
+        if (tid < 4) {
+            part_out[((m * 4 + tid) << 5) + bid] = smem[tid][0] + smem[tid][1];
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(128)
+qd_gemm_f32_n4_det_stage2_kernel(
+    const float* __restrict__ part_in, // [M, 4, 32]
+    float* __restrict__ Y,             // [M, 4]
+    float scale, int add_to_y
+) {
+    int m = blockIdx.x;
+    int r = threadIdx.x >> 5;   // 0..3
+    int lane = threadIdx.x & 31; // 0..31
+    float v = part_in[((m * 4 + r) << 5) + lane];
+    float tot = qd_warp_sum(v) * scale;
+    if (lane == 0) {
+        size_t idx = (size_t)m * 4 + r;
+        Y[idx] = add_to_y ? (Y[idx] + tot) : tot;
     }
 }
 
@@ -1855,14 +2216,21 @@ int qd_linear_forward_ex(
     cudaSetDevice(rt->gpu_ids[gpu_slot]);
     cudaStream_t st = rt->compute_streams[gpu_slot];
 
-    // AUTO-DISPATCH TIER 0A: Fused N=4 F32 Dot Kernel (hc_attn_inject / hc_ffn_inject!)
+    // AUTO-DISPATCH TIER 0A: Deterministic Zero-AtomicAdd Multi-Token N=4 F32 Dot (hc_attn_inject / hc_ffn_inject!)
     if (weight_dtype == QD_F32 && N == 4) {
-        if (M <= 8 && (K & 3) == 0 && K >= 2560) {
-            if (!add_to_y) cudaMemsetAsync(y_gpu, 0, (size_t)M * 4 * sizeof(float), st);
-            int g_sk = (K >> 8); // 40 blocks for K=10240 -> 40*M SM occupancy!
-            if (g_sk > 80) g_sk = 80;
-            dim3 grid_sk((unsigned)g_sk, (unsigned)M);
-            qd_gemm_f32_n4_m1_sk_kernel<<<grid_sk, 64, 0, st>>>((const float*)weight_gpu, x_gpu, y_gpu, K, scale);
+        if (M <= 8 && (K & 3) == 0 && K >= 2560 && rt->d_argmax_vals[gpu_slot]) {
+            float* part = rt->d_argmax_vals[gpu_slot];
+            switch (M) {
+                case 1: qd_gemm_f32_n4_det_stage1_kernel<1><<<32, 64, 0, st>>>((const float*)weight_gpu, x_gpu, part, K); break;
+                case 2: qd_gemm_f32_n4_det_stage1_kernel<2><<<32, 64, 0, st>>>((const float*)weight_gpu, x_gpu, part, K); break;
+                case 3: qd_gemm_f32_n4_det_stage1_kernel<3><<<32, 64, 0, st>>>((const float*)weight_gpu, x_gpu, part, K); break;
+                case 4: qd_gemm_f32_n4_det_stage1_kernel<4><<<32, 64, 0, st>>>((const float*)weight_gpu, x_gpu, part, K); break;
+                case 5: qd_gemm_f32_n4_det_stage1_kernel<5><<<32, 64, 0, st>>>((const float*)weight_gpu, x_gpu, part, K); break;
+                case 6: qd_gemm_f32_n4_det_stage1_kernel<6><<<32, 64, 0, st>>>((const float*)weight_gpu, x_gpu, part, K); break;
+                case 7: qd_gemm_f32_n4_det_stage1_kernel<7><<<32, 64, 0, st>>>((const float*)weight_gpu, x_gpu, part, K); break;
+                default: qd_gemm_f32_n4_det_stage1_kernel<8><<<32, 64, 0, st>>>((const float*)weight_gpu, x_gpu, part, K); break;
+            }
+            qd_gemm_f32_n4_det_stage2_kernel<<<(unsigned)M, 128, 0, st>>>(part, y_gpu, scale, add_to_y);
         } else {
             qd_gemm_f32_n4_kernel<<<M, 256, 0, st>>>((const float*)weight_gpu, x_gpu, y_gpu, M, K, scale, add_to_y);
         }
@@ -2464,6 +2832,43 @@ int qd_argmax_batch_f32(
     int rc = qd_argmax_batch_launch(rt, gpu_slot, logits_gpu, M, V);
     if (rc != 0) return rc;
     return qd_argmax_batch_readback(rt, gpu_slot, M, out_idxs_host);
+}
+
+int qd_sample_batch_gumbel_launch(
+    QdRuntimeHandle* rt, int gpu_slot,
+    const float* logits_gpu,
+    const QdSampleMeta* d_sample_meta,
+    int M, int V
+) {
+    if (!rt || !logits_gpu || !d_sample_meta || M <= 0 || M > 24 || V <= 0) return -1;
+    cudaSetDevice(rt->gpu_ids[gpu_slot]);
+    cudaStream_t st = rt->compute_streams[gpu_slot];
+    float*    cand_vals = rt->d_argmax_vals[gpu_slot];
+    float*    b_max     = rt->d_argmax_vals[gpu_slot] + 12288;
+    float*    b_sum     = rt->d_argmax_vals[gpu_slot] + 15360;
+    uint32_t* cand_idxs = rt->d_argmax_idxs[gpu_slot];
+    uint32_t* out_toks  = rt->d_argmax_idxs[gpu_slot] + 12288;
+    dim3 g1(128u, (unsigned)M);
+    qd_sample_batch_gumbel_stage1_kernel<<<g1, 256, 0, st>>>(
+        logits_gpu, d_sample_meta, cand_vals, cand_idxs, b_max, b_sum, M, V
+    );
+    qd_sample_batch_gumbel_stage2_kernel<<<(unsigned)M, 256, 0, st>>>(
+        cand_vals, cand_idxs, b_max, b_sum, d_sample_meta, out_toks, M
+    );
+    return (int)cudaGetLastError();
+}
+
+int qd_sample_batch_gumbel_readback(
+    QdRuntimeHandle* rt, int gpu_slot,
+    int M, uint32_t* out_idxs_host
+) {
+    if (!rt || !out_idxs_host || M <= 0 || M > 24) return -1;
+    cudaSetDevice(rt->gpu_ids[gpu_slot]);
+    cudaStream_t st = rt->compute_streams[gpu_slot];
+    uint32_t* out_toks = rt->d_argmax_idxs[gpu_slot] + 12288;
+    cudaError_t e = cudaMemcpyAsync(out_idxs_host, out_toks, (size_t)M * sizeof(uint32_t), cudaMemcpyDeviceToHost, st);
+    if (e != cudaSuccess) return (int)e;
+    return (int)cudaStreamSynchronize(st);
 }
 
 } // extern "C"

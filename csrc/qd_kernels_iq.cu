@@ -1514,6 +1514,116 @@ qd_shexp_mt_gate_up_silu_iq4_xs_kernel(
     }
 }
 
+// Fused Mixed-Format Split-K=4 128-Thread Volta __dp4a SharedExpert: IQ4_XS Gate + Q4_K Up + SiLU (MT = 1..8, 0 spills!)
+// Leaves Q8_1 quantized xq/xd live in d_x_fp16 so the immediately following Q8_0_SOA Router can reuse_x!
+template <int MT>
+__global__ void __launch_bounds__(128)
+qd_shexp_mt_gate_up_silu_iq4xs_q4k_kernel(
+    const QdBlockIQ4_XS* __restrict__ Wg,
+    const QdBlockQ4_K*   __restrict__ Wu,
+    const int8_t* __restrict__ xq,
+    const float*  __restrict__ xd,
+    float* __restrict__ act_out,
+    int FFN, int H
+) {
+    int row = blockIdx.x;
+    if (row >= FFN) return;
+    __shared__ float sG[MT][4];
+    __shared__ float sU[MT][4];
+    int tid  = threadIdx.x;
+    int wid  = tid >> 5;
+    int lane = tid & 31;
+
+    int nb   = H >> 8;
+    int nb32 = H >> 5;
+    int ib   = lane >> 2;
+    int g    = lane & 3;
+    int hi_nib   = g >> 1;
+    int byte_off = 16 * ib + ((g & 1) << 3);
+    int k_off    = g << 3;
+    int sh_n     = hi_nib << 2;
+
+    const QdBlockIQ4_XS* wg = Wg + (size_t)row * nb;
+    const QdBlockQ4_K*   wu = Wu + (size_t)row * nb;
+
+    // Pass 1: Gate (IQ4_XS)
+    {
+        float acc[MT];
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+        #pragma unroll 1
+        for (int b = wid; b < nb; b += 4) {
+            const QdBlockIQ4_XS* blk = wg + b;
+            float d = qd_f16_bits_to_f32(qd_ldcs_u16(&blk->d));
+            uint16_t sh = qd_ldcs_u16(&blk->scales_h);
+            uint8_t  sl = qd_ldcs_u8(&blk->scales_l[ib >> 1]);
+            int ls = ((sl >> ((ib & 1) << 2)) & 0xF) | (((sh >> (ib << 1)) & 3) << 4);
+            float d_sc = d * (float)(ls - 32);
+            uint2 q2 = qd_ldcs_u2(reinterpret_cast<const uint2*>(blk->qs + byte_off));
+            int w0 = qd_iq4_nl_lut4(0, q2.x, sh_n);
+            int w1 = qd_iq4_nl_lut4(0, q2.y, sh_n);
+            int x_blk = (b << 3) + ib;
+            int x_idx = (b << 8) + (ib << 5) + k_off;
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                const int* xp = reinterpret_cast<const int*>(xq + (size_t)m * H + x_idx);
+                int dp = __dp4a(w0, __ldg(&xp[0]), __dp4a(w1, __ldg(&xp[1]), 0));
+                acc[m] = fmaf(d_sc * __ldg(&xd[(size_t)m * nb32 + x_blk]), (float)dp, acc[m]);
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            float v = qd_warp_sum(acc[m]);
+            if (lane == 0) sG[m][wid] = v;
+        }
+    }
+    // Pass 2: Up (Q4_K, exact signed-int8 __dp4a + min-term sum via __dp4a(0x01010101, x)!)
+    {
+        int j_q4 = ib >> 1;
+        int sh_q4 = (ib & 1) << 2;
+        int qs_off = (j_q4 << 5) + k_off;
+        float acc[MT];
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+        #pragma unroll 1
+        for (int b = wid; b < nb; b += 4) {
+            const QdBlockQ4_K* blk = wu + b;
+            float d    = qd_f16_bits_to_f32(qd_ldcs_u16(&blk->d));
+            float dmin = qd_f16_bits_to_f32(qd_ldcs_u16(&blk->dmin));
+            uint8_t sc_u8, mn_u8;
+            qd_get_scale_min_k4(ib, blk->scales, sc_u8, mn_u8);
+            float d_sc = d * (float)sc_u8;
+            float d_mn = dmin * (float)mn_u8;
+            uint2 q2 = qd_ldcs_u2(reinterpret_cast<const uint2*>(blk->qs + qs_off));
+            int w0 = (int)((q2.x >> sh_q4) & 0x0F0F0F0Fu);
+            int w1 = (int)((q2.y >> sh_q4) & 0x0F0F0F0Fu);
+            int x_blk = (b << 3) + ib;
+            int x_idx = (b << 8) + (ib << 5) + k_off;
+            #pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                const int* xp = reinterpret_cast<const int*>(xq + (size_t)m * H + x_idx);
+                int x0 = __ldg(&xp[0]);
+                int x1 = __ldg(&xp[1]);
+                int dp_w = __dp4a(w0, x0, __dp4a(w1, x1, 0));
+                int dp_1 = __dp4a(0x01010101, x0, __dp4a(0x01010101, x1, 0));
+                float x_d = __ldg(&xd[(size_t)m * nb32 + x_blk]);
+                acc[m] = fmaf(x_d, fmaf(d_sc, (float)dp_w, -d_mn * (float)dp_1), acc[m]);
+            }
+        }
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            float v = qd_warp_sum(acc[m]);
+            if (lane == 0) sU[m][wid] = v;
+        }
+    }
+    __syncthreads();
+    if (tid < MT) {
+        float gv = (sG[tid][0] + sG[tid][1]) + (sG[tid][2] + sG[tid][3]);
+        float uv = (sU[tid][0] + sU[tid][1]) + (sU[tid][2] + sU[tid][3]);
+        act_out[(size_t)tid * FFN + row] = qd_silu(gv) * uv;
+    }
+}
+
 // v10.0 Pass #27: 256-Thread SMEM + 4-Op Volta PRMT+LOP3 + __dp4a IQ4_NL GEMV (MT = 2..16, K % 256 == 0 -> shexp_down!)
 // Replaces scalar multiply + 4x SHFL.IDX with SIMD __dp4a + SMEM x cache (2.0x faster Solo & Single-Pass 4U/8U!)
 template <int MT>
@@ -7142,6 +7252,29 @@ qd_bf16_to_q4_0_soa_kernel(
     if (lane == 0) dst_d[b] = __half_as_ushort(__float2half(d));
 }
 
+// Quantize F32 [N, K] matrix -> Q8_0_SOA (qs[N*K] + fp16 scales[N*(K/32)]) on GPU at load time!
+__global__ void __launch_bounds__(256)
+qd_f32_to_q8_0_soa_kernel(
+    const float* __restrict__ src_f32,
+    int8_t* __restrict__ dst_qs,
+    uint16_t* __restrict__ dst_d,
+    size_t total_blocks
+) {
+    size_t b = ((size_t)blockIdx.x << 3) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (b >= total_blocks) return;
+    float v = __ldg(&src_f32[(b << 5) + lane]);
+    float amax = qd_warp_max(fabsf(v));
+    amax = __shfl_sync(0xFFFFFFFFu, amax, 0);
+    float d = amax * (1.0f / 127.0f);
+    float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(v * inv_d);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    dst_qs[(b << 5) + lane] = (int8_t)q;
+    if (lane == 0) dst_d[b] = __half_as_ushort(__float2half(d));
+}
+
 // Quantize BF16 [N, K] matrix -> Q8_0_SOA (qs[N*K] + fp16 scales[N*(K/32)]) on GPU at load time!
 __global__ void __launch_bounds__(256)
 qd_bf16_to_q8_0_soa_kernel(
@@ -8344,6 +8477,23 @@ int qd_bf16_to_q8_0_soa(
     return (int)cudaGetLastError();
 }
 
+int qd_f32_to_q8_0_soa(
+    QdRuntimeHandle* rt, int gpu_slot,
+    const float* src_f32_gpu, void* dst_soa_gpu,
+    int N, int K
+) {
+    if (!rt || !src_f32_gpu || !dst_soa_gpu || N <= 0 || K <= 0 || (K & 31) != 0) return -1;
+    cudaSetDevice(rt->gpu_ids[gpu_slot]);
+    size_t elems = (size_t)N * (size_t)K;
+    size_t nb = elems >> 5;
+    int8_t* dst_qs = (int8_t*)dst_soa_gpu;
+    uint16_t* dst_d = (uint16_t*)(dst_qs + elems);
+    qd_f32_to_q8_0_soa_kernel<<<(unsigned)((nb + 7) >> 3), 256, 0, rt->compute_streams[gpu_slot]>>>(
+        src_f32_gpu, dst_qs, dst_d, nb
+    );
+    return (int)cudaGetLastError();
+}
+
 int qd_mtp_add_streams_broadcast(
     QdRuntimeHandle* rt, int gpu_slot,
     const float* h2, const float* e2, float* R_out,
@@ -8560,6 +8710,36 @@ int qd_shexp_mt_gate_up_silu_iq4_xs(
         case 6: qd_shexp_mt_gate_up_silu_iq4_xs_kernel<6><<<FFN, 128, 0, st>>>(wg, wu, xq, xd, act_out, FFN, H); break;
         case 7: qd_shexp_mt_gate_up_silu_iq4_xs_kernel<7><<<FFN, 128, 0, st>>>(wg, wu, xq, xd, act_out, FFN, H); break;
         default: qd_shexp_mt_gate_up_silu_iq4_xs_kernel<8><<<FFN, 128, 0, st>>>(wg, wu, xq, xd, act_out, FFN, H); break;
+    }
+    return (int)cudaGetLastError();
+}
+
+int qd_shexp_mt_gate_up_silu_iq4xs_q4k(
+    QdRuntimeHandle* rt, int gpu_slot,
+    const void* w_gate_iq4xs, const void* w_up_q4k,
+    const float* x_gpu, float* act_out,
+    int M, int H, int FFN
+) {
+    if (!rt || !w_gate_iq4xs || !w_up_q4k || !x_gpu || !act_out || M <= 0 || M > 8 || (H & 255) != 0) return -1;
+    cudaSetDevice(rt->gpu_ids[gpu_slot]);
+    cudaStream_t st = rt->compute_streams[gpu_slot];
+    int8_t* xq = (int8_t*)rt->d_x_fp16[gpu_slot];
+    size_t x_elems = (size_t)M * (size_t)H;
+    size_t xq_al = (x_elems + 255ULL) & ~255ULL;
+    float* xd = (float*)(xq + xq_al);
+    size_t nb_x = x_elems >> 5;
+    qd_iq_quantize_q8_1_kernel<<<(unsigned)((nb_x + 7) >> 3), 256, 0, st>>>(x_gpu, xq, xd, nb_x);
+    const QdBlockIQ4_XS* wg = (const QdBlockIQ4_XS*)w_gate_iq4xs;
+    const QdBlockQ4_K*   wu = (const QdBlockQ4_K*)w_up_q4k;
+    switch (M) {
+        case 1: qd_shexp_mt_gate_up_silu_iq4xs_q4k_kernel<1><<<FFN, 128, 0, st>>>(wg, wu, xq, xd, act_out, FFN, H); break;
+        case 2: qd_shexp_mt_gate_up_silu_iq4xs_q4k_kernel<2><<<FFN, 128, 0, st>>>(wg, wu, xq, xd, act_out, FFN, H); break;
+        case 3: qd_shexp_mt_gate_up_silu_iq4xs_q4k_kernel<3><<<FFN, 128, 0, st>>>(wg, wu, xq, xd, act_out, FFN, H); break;
+        case 4: qd_shexp_mt_gate_up_silu_iq4xs_q4k_kernel<4><<<FFN, 128, 0, st>>>(wg, wu, xq, xd, act_out, FFN, H); break;
+        case 5: qd_shexp_mt_gate_up_silu_iq4xs_q4k_kernel<5><<<FFN, 128, 0, st>>>(wg, wu, xq, xd, act_out, FFN, H); break;
+        case 6: qd_shexp_mt_gate_up_silu_iq4xs_q4k_kernel<6><<<FFN, 128, 0, st>>>(wg, wu, xq, xd, act_out, FFN, H); break;
+        case 7: qd_shexp_mt_gate_up_silu_iq4xs_q4k_kernel<7><<<FFN, 128, 0, st>>>(wg, wu, xq, xd, act_out, FFN, H); break;
+        default: qd_shexp_mt_gate_up_silu_iq4xs_q4k_kernel<8><<<FFN, 128, 0, st>>>(wg, wu, xq, xd, act_out, FFN, H); break;
     }
     return (int)cudaGetLastError();
 }

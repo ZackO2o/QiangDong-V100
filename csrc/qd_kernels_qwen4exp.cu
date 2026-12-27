@@ -4122,8 +4122,10 @@ qd_gdn_conv1d_silu_batch_graph_kernel(
 __global__ void __launch_bounds__(256)
 qd_gdn_recurrent_step_batch_graph_kernel(
     const float* __restrict__ qkv,
-    const float* __restrict__ decay_in,
-    const float* __restrict__ beta_in,
+    const float* __restrict__ alpha_raw,
+    const float* __restrict__ beta_raw,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ ssm_dt_bias,
     void* const* __restrict__ d_ssm_table,
     void* const* __restrict__ d_ssm_snap_table,
     int max_snaps,
@@ -4150,6 +4152,11 @@ qd_gdn_recurrent_step_batch_graph_kernel(
     size_t head_off = (size_t)h * head_dim * head_dim;
     float* S_head = ((float*)d_ssm_table[sid]) + head_off;
 
+    float a_raw = __ldg(&ssm_a[h]);
+    float neg_a = (a_raw < 0.0f) ? a_raw : -__expf(a_raw);
+    float dt_b  = __ldg(&ssm_dt_bias[h]);
+    float q_scale_inv = rsqrtf((float)head_dim);
+
     float s_reg[16];
     int k_base = rg * 16;
     #pragma unroll
@@ -4157,12 +4164,25 @@ qd_gdn_recurrent_step_batch_graph_kernel(
 
     __shared__ float sQ[2][128];
     __shared__ float sK[2][128];
+    __shared__ float sNorm[8];
     __shared__ float sRedSK[8][32];
     __shared__ float sRedO[8][32];
 
+    // Step 0 fused in-smem L2-norm of Q (with 1/sqrt(D)) and K — bit-exact match to qd_gdn_prep_qk_kernel!
     const float* qkv_b = qkv + (size_t)(bi * S) * qkv_stride;
-    if (tid < 128) sQ[0][tid]       = qkv_b[qk_h * head_dim + tid];
-    else           sK[0][tid - 128] = qkv_b[qk_total + qk_h * head_dim + (tid - 128)];
+    float v0 = (tid < 128) ? qkv_b[qk_h * head_dim + tid]
+                           : qkv_b[qk_total + qk_h * head_dim + (tid - 128)];
+    float wsq0 = qd_warp_sum(v0 * v0);
+    if (lc == 0) sNorm[rg] = wsq0;
+    __syncthreads();
+    if (tid < 128) {
+        float ss = sNorm[0] + sNorm[1] + sNorm[2] + sNorm[3];
+        float sc = rsqrtf(ss + 1e-6f) * q_scale_inv;
+        sQ[0][tid] = v0 * sc;
+    } else {
+        float ss = sNorm[4] + sNorm[5] + sNorm[6] + sNorm[7];
+        sK[0][tid - 128] = v0 * rsqrtf(ss + 1e-6f);
+    }
     __syncthreads();
 
     for (int stp = 0; stp < S; ++stp) {
@@ -4170,14 +4190,21 @@ qd_gdn_recurrent_step_batch_graph_kernel(
         int nxt = cur ^ 1;
         int m   = bi * S + stp;
         const float* row = qkv + (size_t)m * qkv_stride;
-        float v_col = __ldg(&row[2 * qk_total + h * head_dim + col]);
-        float decay = __ldg(&decay_in[(size_t)m * num_heads + h]);
-        float beta  = __ldg(&beta_in[(size_t)m * num_heads + h]);
+        float v_col = row[2 * qk_total + h * head_dim + col];
 
+        // Fused decay & beta — bit-exact match to qd_gdn_prep_decay_beta_kernel!
+        float ax = alpha_raw[(size_t)m * num_heads + h] + dt_b;
+        float sp = (ax > 20.0f) ? ax : log1pf(__expf(ax));
+        float decay = __expf(neg_a * sp);
+        float beta  = qd_sigmoid(beta_raw[(size_t)m * num_heads + h]);
+
+        float v_nxt = 0.0f;
         if (stp + 1 < S) {
             const float* next_row = row + qkv_stride;
-            if (tid < 128) sQ[nxt][tid]       = next_row[qk_h * head_dim + tid];
-            else           sK[nxt][tid - 128] = next_row[qk_total + qk_h * head_dim + (tid - 128)];
+            v_nxt = (tid < 128) ? next_row[qk_h * head_dim + tid]
+                                : next_row[qk_total + qk_h * head_dim + (tid - 128)];
+            float wsq = qd_warp_sum(v_nxt * v_nxt);
+            if (lc == 0) sNorm[rg] = wsq;
         }
 
         float sk_part = 0.0f;
@@ -4188,6 +4215,17 @@ qd_gdn_recurrent_step_batch_graph_kernel(
         }
         sRedSK[rg][lc] = sk_part;
         __syncthreads();
+
+        if (stp + 1 < S) {
+            if (tid < 128) {
+                float ss = sNorm[0] + sNorm[1] + sNorm[2] + sNorm[3];
+                float sc = rsqrtf(ss + 1e-6f) * q_scale_inv;
+                sQ[nxt][tid] = v_nxt * sc;
+            } else {
+                float ss = sNorm[4] + sNorm[5] + sNorm[6] + sNorm[7];
+                sK[nxt][tid - 128] = v_nxt * rsqrtf(ss + 1e-6f);
+            }
+        }
 
         float pred_v = (sRedSK[0][lc] + sRedSK[1][lc]) + (sRedSK[2][lc] + sRedSK[3][lc])
                      + (sRedSK[4][lc] + sRedSK[5][lc]) + (sRedSK[6][lc] + sRedSK[7][lc]);
@@ -4208,12 +4246,16 @@ qd_gdn_recurrent_step_batch_graph_kernel(
               + (sRedO[4][lc] + sRedO[5][lc]) + (sRedO[6][lc] + sRedO[7][lc]);
         }
 
+        // FP16 rollback snapshot (2x less snapshot VRAM + 2x less verify write bandwidth, working state stays FP32!)
         if (stp + 1 < S && d_ssm_snap_table && stp < max_snaps) {
-            float* S_sn = (float*)d_ssm_snap_table[sid * max_snaps + stp];
+            half* S_sn = (half*)d_ssm_snap_table[sid * max_snaps + stp];
             if (S_sn) {
                 S_sn += head_off;
                 #pragma unroll
-                for (int r = 0; r < 16; ++r) S_sn[(k_base + r) * head_dim + col] = s_reg[r];
+                for (int r = 0; r < 16; ++r) {
+                    float cl = fminf(fmaxf(s_reg[r], -65504.0f), 65504.0f);
+                    S_sn[(k_base + r) * head_dim + col] = __float2half_rn(cl);
+                }
             }
         }
     }
@@ -4535,15 +4577,11 @@ int qd_gdn_recurrent_step_batch_graph(
     cudaSetDevice(rt->gpu_ids[gpu_slot]);
     cudaStream_t st = rt->compute_streams[gpu_slot];
     int M = B * S;
-    int qkv_stride = 2 * qk_groups * head_dim + num_heads * head_dim;
 
-    qd_gdn_prep_qk_kernel<<<M * 2 * qk_groups, 128, 0, st>>>((float*)qkv, M, head_dim, qk_groups, qkv_stride);
-    qd_gdn_prep_decay_beta_kernel<<<(M * num_heads + 255) >> 8, 256, 0, st>>>(
-        (float*)alpha_raw, (float*)beta_raw, ssm_a, ssm_dt_bias, M, num_heads, 0
-    );
     dim3 grid((unsigned)(num_heads * 4), (unsigned)B);
     qd_gdn_recurrent_step_batch_graph_kernel<<<grid, 256, 0, st>>>(
-        qkv, alpha_raw, beta_raw, d_ssm_table, d_ssm_snap_table, max_snaps, d_meta,
+        qkv, alpha_raw, beta_raw, ssm_a, ssm_dt_bias,
+        d_ssm_table, d_ssm_snap_table, max_snaps, d_meta,
         out, B, S, num_heads, head_dim, qk_groups
     );
     qd_gdn_post_norm_gate_kernel<<<M * num_heads, 128, 0, st>>>(out, gate_in, ssm_norm_w, M, num_heads, head_dim, eps);
@@ -5017,11 +5055,14 @@ qd_gdn_recurrent_step_batch_spec_kernel(
         }
 
         if (stp + 1 < S) {
-            float* S_sn = (float*)qd_pick_ptr16(ssm_snaps, bi * sn_stride + stp);
+            half* S_sn = (half*)qd_pick_ptr16(ssm_snaps, bi * sn_stride + stp);
             if (S_sn) {
                 S_sn += head_off;
                 #pragma unroll
-                for (int r = 0; r < 16; ++r) S_sn[(k_base + r) * head_dim + col] = s_reg[r];
+                for (int r = 0; r < 16; ++r) {
+                    float cl = fminf(fmaxf(s_reg[r], -65504.0f), 65504.0f);
+                    S_sn[(k_base + r) * head_dim + col] = __float2half_rn(cl);
+                }
             }
         }
     }

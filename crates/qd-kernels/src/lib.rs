@@ -79,6 +79,28 @@ pub struct QdBatchStepMeta {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
+pub struct QdSampleMeta {
+    pub inv_temp: [f32; 24],
+    pub top_p: [f32; 24],
+    pub top_k: [i32; 24],
+    pub seed: [u64; 24],
+    pub abs_pos: [u64; 24],
+}
+
+impl Default for QdSampleMeta {
+    fn default() -> Self {
+        Self {
+            inv_temp: [0.0; 24],
+            top_p: [1.0; 24],
+            top_k: [0; 24],
+            seed: [0; 24],
+            abs_pos: [0; 24],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub struct QdColdGpuScratch {
     pub d_hidden: *const f32,
     pub d_gather_x: *mut f32,
@@ -472,6 +494,10 @@ extern "C" {
     fn qd_free_pinned_host(ptr: *mut c_void);
     fn qd_hy41_host_kv_gather_pack(rt: *mut QdRuntimeHandle, host_kv_q8: *const c_void, host_stage_q8: *mut c_void, gpu0_stage_q8: *mut c_void, gpu1_stage_q8: *mut c_void, h_sel_in: *const i32, sel_out_g0: *mut i32, sel_out_g1: *mut i32, m: c_int, top_k: c_int, max_staged_rows: c_int, out_n_unique: *mut c_int) -> c_int;
     fn qd_hy41_mask_tool_logits_f32(rt: *mut QdRuntimeHandle, gpu_slot: c_int, logits: *mut f32, n_rows: c_int, vocab_size: c_int) -> c_int;
+    fn qd_shexp_mt_gate_up_silu_iq4xs_q4k(rt: *mut QdRuntimeHandle, gpu_slot: c_int, w_gate_iq4xs: *const c_void, w_up_q4k: *const c_void, x_gpu: *const f32, act_out: *mut f32, m: c_int, h: c_int, ffn: c_int) -> c_int;
+    fn qd_f32_to_q8_0_soa(rt: *mut QdRuntimeHandle, gpu_slot: c_int, src_f32_gpu: *const f32, dst_soa_gpu: *mut c_void, n: c_int, k: c_int) -> c_int;
+    fn qd_sample_batch_gumbel_launch(rt: *mut QdRuntimeHandle, gpu_slot: c_int, logits_gpu: *const f32, d_sample_meta: *const QdSampleMeta, m: c_int, v: c_int) -> c_int;
+    fn qd_sample_batch_gumbel_readback(rt: *mut QdRuntimeHandle, gpu_slot: c_int, m: c_int, out_idxs_host: *mut u32) -> c_int;
 }
 
 
@@ -2786,6 +2812,65 @@ impl CudaRuntime {
         }
         #[cfg(not(feature = "cuda_linked"))]
         { let _ = (gpu_slot, logits, n_rows, vocab_size); Err(QdError::Cuda(-1, "No CUDA".into())) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn shexp_mt_gate_up_silu_iq4xs_q4k(
+        &self, gpu_slot: usize, w_gate_iq4xs: *const c_void, w_up_q4k: *const c_void,
+        x_gpu: *const f32, act_out: *mut f32, m: usize, h: usize, ffn: usize,
+    ) -> Result<()> {
+        #[cfg(feature = "cuda_linked")]
+        {
+            ck(unsafe {
+                qd_shexp_mt_gate_up_silu_iq4xs_q4k(
+                    self.handle, gpu_slot as c_int, w_gate_iq4xs, w_up_q4k,
+                    x_gpu, act_out, m as c_int, h as c_int, ffn as c_int,
+                )
+            }, "qd_shexp_mt_gate_up_silu_iq4xs_q4k")
+        }
+        #[cfg(not(feature = "cuda_linked"))]
+        { let _ = (gpu_slot, w_gate_iq4xs, w_up_q4k, x_gpu, act_out, m, h, ffn); Err(QdError::Cuda(-1, "No CUDA".into())) }
+    }
+
+    pub fn f32_to_q8_0_soa(
+        &self, gpu_slot: usize, src_f32_gpu: *const f32, dst_soa_gpu: *mut c_void, n: usize, k: usize,
+    ) -> Result<()> {
+        #[cfg(feature = "cuda_linked")]
+        {
+            ck(unsafe {
+                qd_f32_to_q8_0_soa(self.handle, gpu_slot as c_int, src_f32_gpu, dst_soa_gpu, n as c_int, k as c_int)
+            }, "qd_f32_to_q8_0_soa")
+        }
+        #[cfg(not(feature = "cuda_linked"))]
+        { let _ = (gpu_slot, src_f32_gpu, dst_soa_gpu, n, k); Err(QdError::Cuda(-1, "No CUDA".into())) }
+    }
+
+    pub fn sample_batch_gumbel_launch(
+        &self, gpu_slot: usize, logits_gpu: *const f32, d_sample_meta: *const QdSampleMeta, m: usize, v: usize,
+    ) -> Result<()> {
+        #[cfg(feature = "cuda_linked")]
+        {
+            ck(unsafe {
+                qd_sample_batch_gumbel_launch(
+                    self.handle, gpu_slot as c_int, logits_gpu, d_sample_meta, m as c_int, v as c_int,
+                )
+            }, "qd_sample_batch_gumbel_launch")
+        }
+        #[cfg(not(feature = "cuda_linked"))]
+        { let _ = (gpu_slot, logits_gpu, d_sample_meta, m, v); Err(QdError::Cuda(-1, "No CUDA".into())) }
+    }
+
+    pub fn sample_batch_gumbel_readback(
+        &self, gpu_slot: usize, m: usize, out_idxs_host: &mut [u32],
+    ) -> Result<()> {
+        #[cfg(feature = "cuda_linked")]
+        {
+            ck(unsafe {
+                qd_sample_batch_gumbel_readback(self.handle, gpu_slot as c_int, m as c_int, out_idxs_host.as_mut_ptr())
+            }, "qd_sample_batch_gumbel_readback")
+        }
+        #[cfg(not(feature = "cuda_linked"))]
+        { let _ = (gpu_slot, m, out_idxs_host); Err(QdError::Cuda(-1, "No CUDA".into())) }
     }
 }
 

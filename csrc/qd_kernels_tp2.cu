@@ -4,6 +4,7 @@
 #include "qd_common.cuh"
 #include <mma.h>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 
@@ -882,8 +883,73 @@ int qd_stage_handoff_gpu0_to_gpu1_f32(
         cudaEventRecord(rt->mirror_done[1][0], rt->compute_streams[1]);
         return (int)cudaGetLastError();
     }
-    // v11.0 Prefill chunk (> 262144 floats): Full-Duplex 4-Chunk Double-Buffered FP32 PCIe Relay (2x faster handoff, exact FP32!)
+    // Prefill chunk (> 262144 floats): 2x FP16 PCIe Bandwidth Compression + Full-Duplex Double-Buffered Relay!
+    // Packs d_h4 F32 -> FP16 on GPU 0 (using transient d_x_fp16[0]), transfers half the bytes over PCIe Gen3,
+    // and unpacks FP16 -> F32 on GPU 1 (using transient d_x_fp16[1]). Opt-out via QD_HANDOFF_F32=1.
     size_t total = (size_t)count;
+    const char* f32_env = std::getenv("QD_HANDOFF_F32");
+    bool use_fp16_relay = !(f32_env && f32_env[0] == '1')
+        && rt->d_x_fp16[0] && rt->d_x_fp16[1]
+        && total <= rt->x_fp16_elems;
+    if (use_fp16_relay) {
+        size_t max_c = rt->tp2_stage_floats * 2ULL; // in half elements
+        size_t chunk_cap = (total + 3ULL) / 4ULL;
+        if (chunk_cap < 262144ULL) chunk_cap = total;
+        if (chunk_cap > max_c) chunk_cap = max_c;
+
+        half* d_src16 = rt->d_x_fp16[0];
+        half* d_dst16 = rt->d_x_fp16[1];
+        half* pin16[2] = { (half*)rt->h_tp2_stage0, (half*)rt->h_tp2_stage1 };
+        int n_chunks = (int)((total + chunk_cap - 1ULL) / chunk_cap);
+
+        cudaSetDevice(rt->gpu_ids[0]);
+        qd_pack_f32_to_fp16_kernel<<<(unsigned)((total + 255ULL) >> 8), 256, 0, rt->compute_streams[0]>>>(
+            src_gpu0, d_src16, count
+        );
+        cudaEventRecord(rt->comp_done[0][0], rt->compute_streams[0]);
+        cudaStreamWaitEvent(rt->dma_streams[0], rt->comp_done[0][0], 0);
+        {
+            size_t c0 = (chunk_cap <= total) ? chunk_cap : total;
+            cudaMemcpyAsync(pin16[0], d_src16, c0 * sizeof(half), cudaMemcpyDeviceToHost, rt->dma_streams[0]);
+            cudaEventRecord(rt->dma_done[0][0], rt->dma_streams[0]);
+        }
+        bool dst_used[2] = {false, false};
+        for (int ci = 0; ci < n_chunks; ++ci) {
+            size_t off   = (size_t)ci * chunk_cap;
+            size_t chunk = (off + chunk_cap <= total) ? chunk_cap : (total - off);
+            int slot = ci & 1;
+
+            cudaSetDevice(rt->gpu_ids[0]);
+            cudaEventSynchronize(rt->dma_done[0][slot]);
+
+            if (ci + 1 < n_chunks) {
+                int nxt_slot = (ci + 1) & 1;
+                if (dst_used[nxt_slot]) {
+                    cudaSetDevice(rt->gpu_ids[1]);
+                    cudaEventSynchronize(rt->mirror_done[1][nxt_slot]);
+                    cudaSetDevice(rt->gpu_ids[0]);
+                }
+                size_t nxt_off = (size_t)(ci + 1) * chunk_cap;
+                size_t nxt_ch  = (nxt_off + chunk_cap <= total) ? chunk_cap : (total - nxt_off);
+                cudaMemcpyAsync(pin16[nxt_slot], d_src16 + nxt_off, nxt_ch * sizeof(half), cudaMemcpyDeviceToHost, rt->dma_streams[0]);
+                cudaEventRecord(rt->dma_done[0][nxt_slot], rt->dma_streams[0]);
+            }
+
+            cudaSetDevice(rt->gpu_ids[1]);
+            cudaMemcpyAsync(d_dst16 + off, pin16[slot], chunk * sizeof(half), cudaMemcpyHostToDevice, rt->compute_streams[1]);
+            cudaEventRecord(rt->mirror_done[1][slot], rt->compute_streams[1]);
+            dst_used[slot] = true;
+        }
+        cudaSetDevice(rt->gpu_ids[1]);
+        qd_unpack_fp16_to_f32_kernel<<<(unsigned)((total + 255ULL) >> 8), 256, 0, rt->compute_streams[1]>>>(
+            d_dst16, dst_gpu1, count
+        );
+        cudaEventRecord(rt->mirror_done[1][0], rt->compute_streams[1]);
+        cudaEventSynchronize(rt->mirror_done[1][0]);
+        return (int)cudaGetLastError();
+    }
+
+    // Exact FP32 Fallback: Full-Duplex 4-Chunk Double-Buffered FP32 PCIe Relay
     size_t max_c = rt->tp2_stage_floats;
     size_t chunk_cap = (total + 3ULL) / 4ULL;
     if (chunk_cap < 262144ULL) chunk_cap = total;
