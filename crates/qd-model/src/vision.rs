@@ -247,9 +247,28 @@ pub fn encode_multimodal_chat_mrope(
                 let r_ids = tokenizer.encode_literal("user");
                 push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &r_ids);
             }
-            let mut body_ids = Vec::new();
-            encode_qwen_specials_safe(tokenizer, &format!("\n<tool_response>\n{}\n</tool_response>", content), &mut body_ids);
-            push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &body_ids);
+            let mut open_ids = Vec::new();
+            encode_qwen_specials_safe(tokenizer, "\n<tool_response>\n", &mut open_ids);
+            push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &open_ids);
+
+            // Injection-safe & multimodal-aware tool_response body:
+            // - Untrusted tool output is encoded literally (never injecting special tags like <tool_call> or </tool_response>)
+            // - Embedded screenshots (Computer-Use / Browser-Use) get full 3D M-RoPE coordinates inside <tool_response>!
+            let parts: Vec<&str> = content.split(IMAGE_PLACEHOLDER).collect();
+            for (pi, seg) in parts.iter().enumerate() {
+                if !seg.is_empty() {
+                    let seg_ids = tokenizer.encode_literal(seg);
+                    push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &seg_ids);
+                }
+                if pi + 1 < parts.len() && img_idx < images.len() {
+                    push_image(&mut tokens, &mut pos_thw, &mut cur_p, &mut flat_embeds, &images[img_idx])?;
+                    img_idx += 1;
+                }
+            }
+
+            let mut close_ids = Vec::new();
+            encode_qwen_specials_safe(tokenizer, "\n</tool_response>", &mut close_ids);
+            push_text_toks(&mut tokens, &mut pos_thw, &mut cur_p, &close_ids);
             if !next_is_tool {
                 if let Some(id) = im_end_id {
                     push_one(&mut tokens, &mut pos_thw, &mut cur_p, id);

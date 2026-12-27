@@ -471,7 +471,7 @@ pub fn resolve_hy41_thinking_budget_ex(
         return 1;
     }
     match effort {
-        "low" => (max_tokens * 30 / 100).clamp(64, 1024).min(max_tokens.saturating_sub(64).max(1)),
+        "low" | "minimal" => (max_tokens * 30 / 100).clamp(64, 1024).min(max_tokens.saturating_sub(64).max(1)),
         "medium" => {
             let cap = if long_artifact && max_tokens <= 4096 { 1024 } else { 2048 };
             (max_tokens * 45 / 100).clamp(128, cap).min(max_tokens.saturating_sub(128).max(1))

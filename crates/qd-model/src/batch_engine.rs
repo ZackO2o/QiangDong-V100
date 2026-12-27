@@ -372,6 +372,8 @@ struct ActiveSlot {
     seq_len: usize,
     generated: usize,
     pending_tok: Option<u32>,
+    force_next_tok: Option<u32>,
+    orig_think_budget: usize,
     params: SamplingParams,
     guard: ThinkingGuard,
     shield: SteeringAutoShield,
@@ -2975,6 +2977,8 @@ impl PipelineBatchEngine {
                     seq_len: cached,
                     generated: 0,
                     pending_tok: None,
+                    force_next_tok: None,
+                    orig_think_budget: req.params.thinking_budget,
                     params: req.params,
                     guard,
                     shield,
@@ -3941,10 +3945,32 @@ impl PipelineBatchEngine {
                 };
 
                 let mut forced_override = false;
+                if let Some(ft) = sl.force_next_tok.take() {
+                    if ft != next_tok { forced_override = true; }
+                    next_tok = ft;
+                }
+                // Newline-aligned graceful thinking budget: never slice a number or equation mid-line!
+                // Wait up to +16 tokens for a newline (`\n`) before closing `</think>\n\n`.
+                if sl.guard.in_think
+                    && sl.orig_think_budget > 0
+                    && sl.guard.think_tokens + 1 >= sl.guard.think_budget
+                    && sl.guard.think_budget < sl.orig_think_budget + 16
+                    && sl.generated + 24 < sl.params.max_tokens
+                {
+                    let b = tokenizer.decode_token_bytes(next_tok);
+                    if !b.contains(&b'\n') {
+                        sl.guard.think_budget += 1;
+                    }
+                }
                 match sl.guard.observe(next_tok) {
                     GuardAction::Continue => {}
                     GuardAction::ForceCloseThink(end_id) => {
-                        if end_id != next_tok { forced_override = true; }
+                        if end_id != next_tok {
+                            forced_override = true;
+                            // Follow forced `</think>` with exact `\n\n` boundary so Qwen immediately
+                            // switches into clean final-answer mode instead of continuing mid-thought!
+                            sl.force_next_tok = tokenizer.token_to_id.get("ĊĊ").copied();
+                        }
                         next_tok = end_id;
                     }
                     GuardAction::ForceStopLoop => { finished = true; abnormal_end = true; }
@@ -4259,9 +4285,28 @@ impl PipelineBatchEngine {
 
             let mut finished = false;
             let mut abnormal_end = false;
+            if let Some(ft) = sl.force_next_tok.take() {
+                next_tok = ft;
+            }
+            if sl.guard.in_think
+                && sl.orig_think_budget > 0
+                && sl.guard.think_tokens + 1 >= sl.guard.think_budget
+                && sl.guard.think_budget < sl.orig_think_budget + 16
+                && sl.generated + 24 < sl.params.max_tokens
+            {
+                let b = self.tokenizer.decode_token_bytes(next_tok);
+                if !b.contains(&b'\n') {
+                    sl.guard.think_budget += 1;
+                }
+            }
             match sl.guard.observe(next_tok) {
                 GuardAction::Continue => {}
-                GuardAction::ForceCloseThink(end_id) => { next_tok = end_id; }
+                GuardAction::ForceCloseThink(end_id) => {
+                    if end_id != next_tok {
+                        sl.force_next_tok = self.tokenizer.token_to_id.get("ĊĊ").copied();
+                    }
+                    next_tok = end_id;
+                }
                 GuardAction::ForceStopLoop => { finished = true; abnormal_end = true; }
             }
             if next_tok == eos_id || Some(next_tok) == im_end_id {

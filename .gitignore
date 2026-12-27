@@ -26,6 +26,9 @@ Thumbs.db
 __pycache__/
 *.pyc
 .env
-*token*
+*token*.txt
+*secret*
 *.pem
 *.key
+!crates/qd-tokenizer/
+!crates/qd-tokenizer/**

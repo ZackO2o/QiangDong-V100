@@ -1,0 +1,9 @@
+[package]
+name = "qd-tokenizer"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+qd-core = { path = "../qd-core" }
+qd-io = { path = "../qd-io" }
