@@ -145,7 +145,7 @@ qd_vit_qkv_rope_split_kernel(
     v_out[dst_base + d + half_d] = __float2half(v_src[d + half_d]);
 }
 
-// Fused Bias + PyTorch tanh-GELU (eliminates 28 full-tensor HBM2 passes per image!)
+// Fused Bias + PyTorch tanh-GELU (Qwen3-VL) and Exact erf-GELU (Hy4.1-flash SigLIP2 & Projector)
 __global__ void __launch_bounds__(256)
 qd_vit_add_bias_gelu_f32_kernel(float* __restrict__ y, const float* __restrict__ bias, int M, int N) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -154,6 +154,16 @@ qd_vit_add_bias_gelu_f32_kernel(float* __restrict__ y, const float* __restrict__
         float v = y[idx] + (bias ? __ldg(&bias[idx % N]) : 0.0f);
         float c = 0.7978845608028654f * (v + 0.044715f * v * v * v);
         y[idx] = 0.5f * v * (1.0f + tanhf(c));
+    }
+}
+
+__global__ void __launch_bounds__(256)
+qd_vit_add_bias_gelu_erf_f32_kernel(float* __restrict__ y, const float* __restrict__ bias, int M, int N) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)M * N;
+    if (idx < total) {
+        float v = y[idx] + (bias ? __ldg(&bias[idx % N]) : 0.0f);
+        y[idx] = 0.5f * v * (1.0f + erff(v * 0.7071067811865475f));
     }
 }
 
@@ -382,7 +392,9 @@ int qd_vit_linear_fused_fp16_f32(
     unsigned grid = (unsigned)((y_elems + 255) >> 8);
     if (res_dst_f32) {
         qd_vit_add_bias_residual_f32_kernel<<<grid, 256, 0, st>>>(res_dst_f32, y_f32, bias_f32, M, N);
-    } else if (apply_gelu) {
+    } else if (apply_gelu == 2) {
+        qd_vit_add_bias_gelu_erf_f32_kernel<<<grid, 256, 0, st>>>(y_f32, bias_f32, M, N);
+    } else if (apply_gelu == 1) {
         qd_vit_add_bias_gelu_f32_kernel<<<grid, 256, 0, st>>>(y_f32, bias_f32, M, N);
     } else if (bias_f32) {
         qd_vit_add_bias_f32_kernel<<<grid, 256, 0, st>>>(y_f32, bias_f32, M, N);

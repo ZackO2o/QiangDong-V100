@@ -8,11 +8,11 @@
 
 **Volta は終わらない。Dual Tesla V100-32GB 向けにゼロから構築した Pure Rust（外部クレートゼロ）＋ ネイティブ `sm_70` CUDA 推論エンジン**
 
-*1M コンテキスト · C4 並列 195.8 tok/s · 100.0% Hot MoE VRAM 常駐 · Full-HD OCR · 662 / 662 Zero-Spill SASS*
+*1M コンテキスト · C4 並列 195.8 tok/s · 100.0% Hot MoE VRAM 常駐 · Full-HD OCR · 664 / 664 Zero-Spill SASS*
 
 <p>
   <a href="https://github.com/ZackO2o/QiangDong-V100/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/Release-v1.0.0-F5B700?style=for-the-badge&logo=github" alt="Release v1.0.0"/></a>
-  <img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20(662%2F662%200--Spill)-00E5FF?style=for-the-badge&logo=nvidia&logoColor=000" alt="Volta sm_70"/>
+  <img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20(664%2F664%200--Spill)-00E5FF?style=for-the-badge&logo=nvidia&logoColor=000" alt="Volta sm_70"/>
   <img src="https://img.shields.io/badge/Rust-Zero%20External%20Crates-F97316?style=for-the-badge&logo=rust&logoColor=fff" alt="Pure Rust"/>
   <img src="https://img.shields.io/badge/Context-1%2C048%2C576%20(1M)-10B981?style=for-the-badge" alt="1M Context"/>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-A855F7?style=for-the-badge" alt="MIT + NO CLAUDE License"/></a>
@@ -33,7 +33,7 @@
 >
 > **私たちはその常識を覆すため、ベアメタルから専用推論エンジンを完全新規開発しました。**
 >
-> **QiangDong-V100 `v1.0.0`** は、旧世代 Dual-Socket X99 サーバー上の **2 枚の Tesla V100 PCIe 32GB** を、**1,048,576（1M）コンテキスト・1920×1080 Full-HD 視覚 OCR・4 ユーザー同時 `195.8 tok/s` の厳密無損失（`TVD=0`）投機的デコード**をこなすプロダクション推論ノードへと変貌させます。全 **512 MoE エキスパートが `100.0%` HBM2 常駐**、Rust 外部クレート依存 **ゼロ**、そして **全 `662 / 662` Volta `sm_70` カーネルが `0 bytes stack / 0 bytes register spill` 監査を完全通過**しています。
+> **QiangDong-V100 `v1.0.0`** は、旧世代 Dual-Socket X99 サーバー上の **2 枚の Tesla V100 PCIe 32GB** を、**1,048,576（1M）コンテキスト・1920×1080 Full-HD 視覚 OCR・4 ユーザー同時 `195.8 tok/s` の厳密無損失（`TVD=0`）投機的デコード**をこなすプロダクション推論ノードへと変貌させます。全 **512 MoE エキスパートが `100.0%` HBM2 常駐**、Rust 外部クレート依存 **ゼロ**、そして **全 `664 / 664` Volta `sm_70` カーネルが `0 bytes stack / 0 bytes register spill` 監査を完全通過**しています。
 
 ---
 
@@ -47,7 +47,7 @@
 | **最大ネイティブ・コンテキスト長** | **`1,048,576` tokens (1M)**（**128K Dual-NIAH PASS @ `28.7 tok/s`**） | `34 B/tok` プール Indexer ＋ `8.45 GB` Host-RAM Paged `Q8_0` KV |
 | **MoE エキスパート VRAM 常駐率** | **`100.0% Hot`（`20,992 / 20,992` 全常駐、`SOA=41L`）** | `4×32K` / `1×1M` 両モードで PCIe スワップ **ゼロ** |
 | **Full-HD マルチモーダル OCR** | **`1920×1080` (`2,138` tok) — `100%` 完全一致 OCR ＋ 3D 空間位置** | `SigLIP2` `O(1)` 6 MiB Flash-MHA ＋ 厳密インターリーブ 3D `IM-RoPE` |
-| **Volta `sm_70` カーネル品質** | **`662 / 662` カーネル `0 B Stack / 0 B Spill`** | 独自 CUDA 12.4 ＋ Pure Rust（警告 `0`、単体テスト `19/19` PASS） |
+| **Volta `sm_70` カーネル品質** | **`664 / 664` カーネル `0 B Stack / 0 B Spill`** | 独自 CUDA 12.4 ＋ Pure Rust（警告 `0`、単体テスト `19/19` PASS） |
 | **API 互換性** | **OpenAI `/v1/chat/completions` ＋ Anthropic `/v1/messages`** | SSE ストリーミング、Tool Calling、画像 Base64/URL、思考途中切れ防止 |
 
 ---
@@ -117,7 +117,7 @@
 git clone https://github.com/ZackO2o/QiangDong-V100.git
 cd QiangDong-V100
 
-# 1. 原生 sm_70 CUDA (662/662 0-Spill 監査) + Pure Rust ビルド & 19/19 テスト
+# 1. 原生 sm_70 CUDA (664/664 0-Spill 監査) + Pure Rust ビルド & 19/19 テスト
 RUSTFLAGS='-D warnings' bash scripts/build_v100.sh
 
 # 2A. 本番推奨（4 並列 × 32K = 128K HBM2 + Full-HD 視覚）

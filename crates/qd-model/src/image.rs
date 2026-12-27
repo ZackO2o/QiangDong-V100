@@ -516,6 +516,7 @@ fn decode_png(bytes: &[u8]) -> Result<RgbImage> {
     let mut color_type = 0u8;
     let mut idat = Vec::new();
     let mut palette: Vec<[u8; 3]> = Vec::new();
+    let mut palette_alpha: Vec<u8> = Vec::new();
 
     while pos + 12 <= bytes.len() {
         let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
@@ -536,6 +537,9 @@ fn decode_png(bytes: &[u8]) -> Result<RgbImage> {
             }
             b"PLTE" => {
                 for ch in cdata.chunks_exact(3) { palette.push([ch[0], ch[1], ch[2]]); }
+            }
+            b"tRNS" => {
+                palette_alpha.extend_from_slice(cdata);
             }
             b"IDAT" => idat.extend_from_slice(cdata),
             b"IEND" => break,
@@ -584,11 +588,29 @@ fn decode_png(bytes: &[u8]) -> Result<RgbImage> {
                 0 => { let g = cur[x]; rgb[o] = g; rgb[o + 1] = g; rgb[o + 2] = g; }
                 2 => { rgb[o] = cur[x * 3]; rgb[o + 1] = cur[x * 3 + 1]; rgb[o + 2] = cur[x * 3 + 2]; }
                 3 => {
-                    let p = palette.get(cur[x] as usize).copied().unwrap_or([0, 0, 0]);
-                    rgb[o] = p[0]; rgb[o + 1] = p[1]; rgb[o + 2] = p[2];
+                    let idx = cur[x] as usize;
+                    let p = palette.get(idx).copied().unwrap_or([255, 255, 255]);
+                    let a = palette_alpha.get(idx).copied().unwrap_or(255) as u16;
+                    let inv = 255 - a;
+                    rgb[o]     = ((p[0] as u16 * a + 255 * inv + 127) / 255) as u8;
+                    rgb[o + 1] = ((p[1] as u16 * a + 255 * inv + 127) / 255) as u8;
+                    rgb[o + 2] = ((p[2] as u16 * a + 255 * inv + 127) / 255) as u8;
                 }
-                4 => { let g = cur[x * 2]; rgb[o] = g; rgb[o + 1] = g; rgb[o + 2] = g; }
-                6 => { rgb[o] = cur[x * 4]; rgb[o + 1] = cur[x * 4 + 1]; rgb[o + 2] = cur[x * 4 + 2]; }
+                4 => {
+                    // Composite Gray+Alpha onto white background (fixes black-text transparent PNGs!)
+                    let g = cur[x * 2] as u16;
+                    let a = cur[x * 2 + 1] as u16;
+                    let v = ((g * a + 255 * (255 - a) + 127) / 255) as u8;
+                    rgb[o] = v; rgb[o + 1] = v; rgb[o + 2] = v;
+                }
+                6 => {
+                    // Composite RGBA onto white background (matches PIL / OpenAI vision standard!)
+                    let a = cur[x * 4 + 3] as u16;
+                    let inv = 255 - a;
+                    rgb[o]     = ((cur[x * 4]     as u16 * a + 255 * inv + 127) / 255) as u8;
+                    rgb[o + 1] = ((cur[x * 4 + 1] as u16 * a + 255 * inv + 127) / 255) as u8;
+                    rgb[o + 2] = ((cur[x * 4 + 2] as u16 * a + 255 * inv + 127) / 255) as u8;
+                }
                 _ => {}
             }
         }

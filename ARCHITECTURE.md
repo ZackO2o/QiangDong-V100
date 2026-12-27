@@ -23,7 +23,7 @@ Unlike Hopper/Blackwell (`sm_90`/`sm_120a`) or NVLink SXM clusters, a commodity 
 | `qd-core` | Model configs (`Hy41Config`, `Qwen4ExpConfig`), GGML/SOA dtype byte-math, exclusive memory planner, RFC 8259 JSON parser/serializer |
 | `qd-io` | Zero-copy Linux `mmap` (`MADV_HUGEPAGE` THP), multi-shard GGUF v3, sidecar auto-discovery (`DFly2.1`, `engram-IQ4_NL`, `mmproj`), Safetensors |
 | `qd-tokenizer` | Pure-Rust Byte-Level BPE (`hy_v4` + `qwen4exp`), UTF-8 streaming decoder, tool-call & `preserved_thinking` chat templates |
-| `qd-kernels` | Safe FFI bridge to `libqd_cuda.a` (`662 / 662` Volta `sm_70` kernels verified `0 B stack / 0 B spill`) |
+| `qd-kernels` | Safe FFI bridge to `libqd_cuda.a` (`664 / 664` Volta `sm_70` kernels verified `0 B stack / 0 B spill`) |
 | `qd-spec` | Closed-Form Dinkelbach + Online PAV draft length optimizer, 6-Gram `propose_after` booster, Suffix Automaton, strict `TVD=0` speculative sampler |
 | `qd-model` | Dual-architecture execution engines: flagship **`hy_v4_flash`** (`Hy4.1-flash-Unbound-v1.0` + `SigLIP2` + `DFly2.1`) and **`qwen4exp`** (`Swift-1.5-Qwen3.8-Flash-Next` + `Qwen3-VL` + `MTP`) |
 | `qd-cli` | Unified `qiangdong` binary (`probe`, `inspect`, `plan`, `run`, `bench`, `serve` OpenAI + Anthropic HTTP/1.1 + SSE server) |
@@ -63,6 +63,6 @@ QiangDong-V100 retains full native support for the 48-layer `qwen4exp` hybrid ar
 ## 5. Strict Quality & Verification Gates
 
 Every build runs `scripts/build_v100.sh`, which enforces:
-1. **`scripts/audit_sass.sh`**: `cuobjdump --dump-resource-usage` across all compiled objects — **`662 / 662` kernels MUST report `0 bytes stack` and `0 bytes spill`** on `sm_70`.
+1. **`scripts/audit_sass.sh`**: `cuobjdump --dump-resource-usage` across all compiled objects — **`664 / 664` kernels MUST report `0 bytes stack` and `0 bytes spill`** on `sm_70`.
 2. **`RUSTFLAGS='-D warnings' cargo build --release --workspace`**: Zero Rust warnings, zero external crates.
 3. **`cargo test --release --workspace`**: `19 / 19` unit tests PASS.

@@ -1541,6 +1541,10 @@ int qd_hy41_host_kv_gather_pack(
     int M, int top_k, int max_staged_rows,
     int* out_n_unique
 );
+int qd_hy41_mask_tool_logits_f32(
+    QdRuntimeHandle* rt, int gpu_slot,
+    float* logits, int n_rows, int vocab_size
+);
 
 #ifdef __cplusplus
 }

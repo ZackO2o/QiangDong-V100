@@ -470,6 +470,7 @@ extern "C" {
     fn qd_malloc_pinned_host(bytes: usize, out_ptr: *mut *mut c_void) -> c_int;
     fn qd_free_pinned_host(ptr: *mut c_void);
     fn qd_hy41_host_kv_gather_pack(rt: *mut QdRuntimeHandle, host_kv_q8: *const c_void, host_stage_q8: *mut c_void, gpu0_stage_q8: *mut c_void, gpu1_stage_q8: *mut c_void, h_sel_in: *const i32, sel_out_g0: *mut i32, sel_out_g1: *mut i32, m: c_int, top_k: c_int, max_staged_rows: c_int, out_n_unique: *mut c_int) -> c_int;
+    fn qd_hy41_mask_tool_logits_f32(rt: *mut QdRuntimeHandle, gpu_slot: c_int, logits: *mut f32, n_rows: c_int, vocab_size: c_int) -> c_int;
 }
 
 
@@ -1697,6 +1698,25 @@ impl CudaRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn vit_linear_fused_erf_fp16_f32(
+        &self, gpu_slot: usize, w_fp16: *const c_void, bias_f32: *const f32,
+        x_f32: *const f32, y_f32: *mut f32, res_dst_f32: *mut f32, apply_gelu_erf: bool,
+        m: usize, n: usize, k: usize,
+    ) -> Result<()> {
+        #[cfg(feature = "cuda_linked")]
+        {
+            ck(unsafe {
+                qd_vit_linear_fused_fp16_f32(
+                    self.handle, gpu_slot as c_int, w_fp16, bias_f32, x_f32, y_f32,
+                    res_dst_f32, if apply_gelu_erf { 2 } else { 0 }, m as c_int, n as c_int, k as c_int,
+                )
+            }, "qd_vit_linear_fused_erf_fp16_f32")
+        }
+        #[cfg(not(feature = "cuda_linked"))]
+        { let _ = (gpu_slot, w_fp16, bias_f32, x_f32, y_f32, res_dst_f32, apply_gelu_erf, m, n, k); Err(QdError::Cuda(-1, "No CUDA".into())) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn vit_mha_2d_rope(&self, gpu_slot: usize, qkv_f32: *const f32, pos_yx: *const i32, qkv_fp16_buf: *mut c_void, out_f32: *mut f32, n: usize, n_heads: usize, head_dim: usize) -> Result<()> {
         #[cfg(feature = "cuda_linked")]
         { ck(unsafe { qd_vit_mha_2d_rope(self.handle, gpu_slot as c_int, qkv_f32, pos_yx, qkv_fp16_buf, out_f32, n as c_int, n_heads as c_int, head_dim as c_int) }, "qd_vit_mha_2d_rope") }
@@ -2745,6 +2765,17 @@ impl CudaRuntime {
         }
         #[cfg(not(feature = "cuda_linked"))]
         { let _ = (host_kv_q8, host_stage_q8, gpu0_stage_q8, gpu1_stage_q8, h_sel_in, sel_out_g0, sel_out_g1, m, top_k, max_staged_rows); Err(QdError::Cuda(-1, "No CUDA".into())) }
+    }
+
+    pub fn hy41_mask_tool_logits(&self, gpu_slot: usize, logits: *mut f32, n_rows: usize, vocab_size: usize) -> Result<()> {
+        #[cfg(feature = "cuda_linked")]
+        {
+            ck(unsafe {
+                qd_hy41_mask_tool_logits_f32(self.handle, gpu_slot as c_int, logits, n_rows as c_int, vocab_size as c_int)
+            }, "qd_hy41_mask_tool_logits_f32")
+        }
+        #[cfg(not(feature = "cuda_linked"))]
+        { let _ = (gpu_slot, logits, n_rows, vocab_size); Err(QdError::Cuda(-1, "No CUDA".into())) }
     }
 }
 

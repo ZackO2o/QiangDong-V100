@@ -8,11 +8,11 @@
 
 **Volta Never Dies. Pure-Rust + Native `sm_70` CUDA Inference Engine Built From Scratch for Dual Tesla V100-32GB.**
 
-*1,048,576 Context · 195.8 tok/s Concurrent · 100.0% Hot MoE in VRAM · Full-HD Vision OCR · 662 / 662 Zero-Spill SASS · Zero External Rust Crates*
+*1,048,576 Context · 195.8 tok/s Concurrent · 100.0% Hot MoE in VRAM · Full-HD Vision OCR · 664 / 664 Zero-Spill SASS · Zero External Rust Crates*
 
 <p>
   <a href="https://github.com/ZackO2o/QiangDong-V100/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/Release-v1.0.0-F5B700?style=for-the-badge&logo=github" alt="Release v1.0.0"/></a>
-  <img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20(662%2F662%200--Spill)-00E5FF?style=for-the-badge&logo=nvidia&logoColor=000" alt="Volta sm_70"/>
+  <img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20(664%2F664%200--Spill)-00E5FF?style=for-the-badge&logo=nvidia&logoColor=000" alt="Volta sm_70"/>
   <img src="https://img.shields.io/badge/Rust-Zero%20External%20Crates-F97316?style=for-the-badge&logo=rust&logoColor=fff" alt="Pure Rust"/>
   <img src="https://img.shields.io/badge/Context-1%2C048%2C576%20(1M)-10B981?style=for-the-badge" alt="1M Context"/>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-A855F7?style=for-the-badge" alt="MIT + NO CLAUDE License"/></a>
@@ -47,7 +47,7 @@
 | **Maximum Native Context Window** | **`1,048,576` tokens (1M)** (`128K Dual-NIAH PASS` @ `28.7 tok/s`) | `34 B/tok` Pooled Indexer + `8.45 GB` Host-RAM Paged `Q8_0` KV |
 | **MoE VRAM Residency (Even at 1M!)** | **`100.0% Hot` (`20,992 / 20,992` experts, `SOA=41L`)** | Zero PCIe expert swap in BOTH `4×32K` and `1×1M` modes |
 | **Full-HD Multimodal Vision OCR** | **`1920×1080` (`2,138` tok) — `100%` Verbatim OCR + 3D Pos** | `SigLIP2` `O(1)` 6 MiB Flash-MHA + Exact Interleaved `IM-RoPE` |
-| **Volta `sm_70` Kernel Craft** | **`662 / 662` Kernels `0 B Stack / 0 B Spill`** | Clean-room CUDA 12.4 + Pure Rust (`0` warnings, `19/19` tests) |
+| **Volta `sm_70` Kernel Craft** | **`664 / 664` Kernels `0 B Stack / 0 B Spill`** | Clean-room CUDA 12.4 + Pure Rust (`0` warnings, `19/19` tests) |
 | **API Compatibility** | **OpenAI `/v1/chat/completions` + Anthropic `/v1/messages`** | Live SSE, Native Tool Calls, Vision Base64/URL, Thinking Guard |
 
 ---
@@ -106,7 +106,7 @@ QiangDong-V100 is engineered specifically for **commodity Dual-V100 PCIe servers
 | **GPU Topology** | Cross-QPI `SYS` (`GPU 0 → NUMA 0`, `GPU 1 → NUMA 1`, **`P2P = 0`**) | PCIe Gen3 ×16 **`21.18 / 22.13 GB/s`** agg H2D/D2H · Pinned Mailbox **`15.16 µs/hop`** (`2.55×` faster than `cudaMemcpyPeer`) |
 | **CPU** | Dual-Socket Intel Xeon E5 Haswell-EP (X99, `24–32` cores / `48` threads, AVX2+FMA3) | Socket-0 engine pinning + parallel AVX2/FMA3 Engram & `O(N)` LUT host gather |
 | **Host Memory** | **`256 GB` Dual-NUMA DDR3-1333 ECC RAM** (`128 GB` per socket) | Hosts 4L `RAM-IQ4_NL` Engram (`0.00 ms` stall) + **`8.45 GB`** (`3.3%`) for full **1M** Paged `Q8_0` DSA KV |
-| **Software Stack** | Ubuntu Linux · CUDA 12.4 (`nvcc sm_70`) · GCC 13 · Rust Stable | **Zero external Cargo crates** · `RUSTFLAGS='-D warnings'` 0 warnings · **`662/662` 0-spill SASS** |
+| **Software Stack** | Ubuntu Linux · CUDA 12.4 (`nvcc sm_70`) · GCC 13 · Rust Stable | **Zero external Cargo crates** · `RUSTFLAGS='-D warnings'` 0 warnings · **`664/664` 0-spill SASS** |
 
 ---
 
@@ -159,7 +159,7 @@ cd QiangDong-V100
 # Optional: Tune X99 Dual-Xeon + PCIe 4096B MaxReadReq + GPU persistence
 sudo bash scripts/hw_tune_x99.sh
 
-# One-command build: 662/662 0-Spill sm_70 SASS audit + zero-warning Rust + 19/19 tests
+# One-command build: 664/664 0-Spill sm_70 SASS audit + zero-warning Rust + 19/19 tests
 RUSTFLAGS='-D warnings' bash scripts/build_v100.sh
 ```
 
@@ -236,7 +236,7 @@ curl http://127.0.0.1:8080/v1/messages \
 
 ```text
 QiangDong-V100/
-├── csrc/                      # 100% original Volta sm_70 CUDA kernels (662/662 0-spill) + AVX2 C++
+├── csrc/                      # 100% original Volta sm_70 CUDA kernels (664/664 0-spill) + AVX2 C++
 │   ├── qd_kernels_hy41.cu     # Hy4.1 MLA, 34B/tok Pooled Indexer, 1M LUT Gather, SigLIP2 Flash-MHA, IM-RoPE
 │   ├── qd_kernels_tp2.cu      # Cross-QPI P2P=0 Q8_1 DMA Relay & Dual-Slot Pinned Mailboxes
 │   ├── qd_kernels_quant.cu    # IQ2_M/IQ3_S/Q4_0_SOA/Q6_K/Q8_0/Q8_1 Volta Warp-32 & HMMA kernels

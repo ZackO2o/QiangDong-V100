@@ -106,7 +106,8 @@ fn f32_to_f16_bits(val: f32) -> u16 {
         return sign | (m as u16);
     }
     let round = (mant + 0x1000) >> 13;
-    sign | ((new_exp as u16) << 10) | (round as u16)
+    let mag = ((new_exp as u16) << 10).wrapping_add(round as u16);
+    if mag >= 0x7C00 { sign | 0x7C00 } else { sign | mag }
 }
 
 fn read_tensor_f32(arch: &GgufArchive, name: &str) -> Result<Vec<f32>> {
@@ -155,7 +156,12 @@ impl Hy41VisionEncoder {
         let n_heads = get_u("clip.vision.attention.head_count", 16);
         let proj_dim = get_u("clip.vision.projection_dim", 3072);
         let eps = get_f("clip.vision.attention.layer_norm_epsilon", 1e-5);
-        let min_pixels = get_u("clip.vision.image_min_pixels", 4096).max(patch_size * merge_size * patch_size * merge_size);
+        let gguf_min_pixels = get_u("clip.vision.image_min_pixels", 4096).max(patch_size * merge_size * patch_size * merge_size);
+        let min_pixels = std::env::var("QD_VISION_MIN_PIXELS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(gguf_min_pixels)
+            .max(patch_size * merge_size * patch_size * merge_size);
         let gguf_max_pixels = get_u("clip.vision.image_max_pixels", 4_194_304);
         let max_pixels = std::env::var("QD_VISION_MAX_PIXELS")
             .ok()
@@ -338,19 +344,24 @@ impl Hy41VisionEncoder {
             }
         }
 
-        // 2. Bilinearly interpolate 128x128 position embeddings to (gh, gw)
+        // 2. Exact Hy4.1-flash pixel-center bilinear interpolation of 128x128 position embeddings
+        //    (`align_corners = False`, `sf = (target + 0.1) / n_grid`, `src = (pos + 0.5) / sf - 0.5`).
         let gs = self.pos_grid_side;
+        let sx = (gw as f32 + 0.1f32) / (gs as f32);
+        let sy = (gh as f32 + 0.1f32) / (gs as f32);
         let mut pos_emb = vec![0.0f32; n_patches * self.dim];
         for py in 0..gh {
-            let fy = if gh > 1 { (py as f32) * ((gs - 1) as f32) / ((gh - 1) as f32) } else { 0.0 };
-            let y0 = (fy.floor() as usize).min(gs - 1);
-            let y1 = (y0 + 1).min(gs - 1);
-            let wy = fy - y0 as f32;
+            let fy = (py as f32 + 0.5f32) / sy - 0.5f32;
+            let y0_i = fy.floor() as isize;
+            let y0 = y0_i.clamp(0, (gs - 1) as isize) as usize;
+            let y1 = (y0_i + 1).clamp(0, (gs - 1) as isize) as usize;
+            let wy = (fy - y0 as f32).clamp(0.0, 1.0);
             for px in 0..gw {
-                let fx = if gw > 1 { (px as f32) * ((gs - 1) as f32) / ((gw - 1) as f32) } else { 0.0 };
-                let x0 = (fx.floor() as usize).min(gs - 1);
-                let x1 = (x0 + 1).min(gs - 1);
-                let wx = fx - x0 as f32;
+                let fx = (px as f32 + 0.5f32) / sx - 0.5f32;
+                let x0_i = fx.floor() as isize;
+                let x0 = x0_i.clamp(0, (gs - 1) as isize) as usize;
+                let x1 = (x0_i + 1).clamp(0, (gs - 1) as isize) as usize;
+                let wx = (fx - x0 as f32).clamp(0.0, 1.0);
                 let w00 = (1.0 - wy) * (1.0 - wx);
                 let w01 = (1.0 - wy) * wx;
                 let w10 = wy * (1.0 - wx);
@@ -408,10 +419,10 @@ impl Hy41VisionEncoder {
                     let s = (n_patches - o2).min(VIT_STRIPE_PATCHES);
                     let x_s = unsafe { d_x.add(o2 * self.dim) };
                     let ao_s = unsafe { d_attn_out.add(o2 * self.dim) };
-                    rt.vit_linear_fused_fp16_f32(g, blk.out_w, blk.out_b, ao_s, self.d_ln, x_s, false, s, self.dim, self.dim)?;
+                    rt.vit_linear_fused_erf_fp16_f32(g, blk.out_w, blk.out_b, ao_s, self.d_ln, x_s, false, s, self.dim, self.dim)?;
                     rt.vit_layernorm_f32(g, x_s, blk.ln2_w, blk.ln2_b, self.d_ln, s, self.dim, self.eps)?;
-                    rt.vit_linear_fused_fp16_f32(g, blk.up_w, blk.up_b, self.d_ln, self.d_ffn, std::ptr::null_mut(), true, s, self.ffn, self.dim)?;
-                    rt.vit_linear_fused_fp16_f32(g, blk.dn_w, blk.dn_b, self.d_ffn, self.d_ln, x_s, false, s, self.dim, self.ffn)?;
+                    rt.vit_linear_fused_erf_fp16_f32(g, blk.up_w, blk.up_b, self.d_ln, self.d_ffn, std::ptr::null_mut(), true, s, self.ffn, self.dim)?;
+                    rt.vit_linear_fused_erf_fp16_f32(g, blk.dn_w, blk.dn_b, self.d_ffn, self.d_ln, x_s, false, s, self.dim, self.ffn)?;
                     o2 += s;
                 }
             }
@@ -454,7 +465,7 @@ impl Hy41VisionEncoder {
             while om < n_merged {
                 let s = (n_merged - om).min(merged_stripe);
                 rt.memcpy_h2d(g, self.d_mm_in as *mut c_void, h_merged[om * merged_dim..(om + s) * merged_dim].as_ptr() as *const c_void, s * merged_dim * 4, false)?;
-                rt.vit_linear_fused_fp16_f32(g, self.mm0_w, self.mm0_b, self.d_mm_in, self.d_mm_mid, std::ptr::null_mut(), true, s, merged_dim, merged_dim)?;
+                rt.vit_linear_fused_erf_fp16_f32(g, self.mm0_w, self.mm0_b, self.d_mm_in, self.d_mm_mid, std::ptr::null_mut(), true, s, merged_dim, merged_dim)?;
                 rt.vit_linear_fp16_f32(g, self.mm2_w, self.mm2_b, self.d_mm_mid, self.d_mm_out, s, self.proj_dim, merged_dim)?;
                 rt.memcpy_d2h(g, proj_out[om * self.proj_dim..].as_mut_ptr() as *mut c_void, self.d_mm_out as *const c_void, s * self.proj_dim * 4)?;
                 om += s;
@@ -531,9 +542,9 @@ pub fn encode_hy41_multimodal_chat_mrope(
     let think_open = tokenizer.token_to_id.get("<think:opensource>").copied().unwrap_or(120_029);
     let think_close = tokenizer.token_to_id.get("</think:opensource>").copied().unwrap_or(120_030);
     let reasoning_tok = tokenizer.token_to_id.get("<｜reasoning_mode:opensource｜>").copied();
-    let img_start = tokenizer.token_to_id.get("<｜hy_image▁start:opensource｜>").copied().unwrap_or(120_016);
-    let img_pad = tokenizer.token_to_id.get("<｜hy_image▁pad:opensource｜>").copied().unwrap_or(120_017);
-    let img_end = tokenizer.token_to_id.get("<｜hy_image▁end:opensource｜>").copied().unwrap_or(120_018);
+    let img_start = tokenizer.token_to_id.get("<｜hy_image▁start:opensource｜>").copied().unwrap_or(120_118);
+    let img_pad = tokenizer.token_to_id.get("<｜hy_image▁pad:opensource｜>").copied().unwrap_or(120_120);
+    let img_end = tokenizer.token_to_id.get("<｜hy_image▁end:opensource｜>").copied().unwrap_or(120_119);
     let effort_str = if enable_thinking { "reasoning_effort:high" } else { "reasoning_effort:no_think" };
     let tools_block = BpeTokenizer::render_hy41_tools_block(tools_json);
 

@@ -8,11 +8,11 @@
 
 **Volta 永不为奴！百分百原创纯 Rust（零第三方 Crate）+ 原生 `sm_70` CUDA 双卡 Tesla V100 旗舰推理引擎**
 
-*1M 百万上下文 · C4 并发 195.8 tok/s · 100.0% 专家全热驻显存 · 1080P 高清视觉 OCR · 662 / 662 零溢出 SASS*
+*1M 百万上下文 · C4 并发 195.8 tok/s · 100.0% 专家全热驻显存 · 1080P 高清视觉 OCR · 664 / 664 零溢出 SASS*
 
 <p>
   <a href="https://github.com/ZackO2o/QiangDong-V100/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/Release-v1.0.0-F5B700?style=for-the-badge&logo=github" alt="Release v1.0.0"/></a>
-  <img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20(662%2F662%200--Spill)-00E5FF?style=for-the-badge&logo=nvidia&logoColor=000" alt="Volta sm_70"/>
+  <img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20(664%2F664%200--Spill)-00E5FF?style=for-the-badge&logo=nvidia&logoColor=000" alt="Volta sm_70"/>
   <img src="https://img.shields.io/badge/Rust-零外部依赖%20Zero%20Crates-F97316?style=for-the-badge&logo=rust&logoColor=fff" alt="Pure Rust"/>
   <img src="https://img.shields.io/badge/Context-1%2C048%2C576%20(1M)-10B981?style=for-the-badge" alt="1M Context"/>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-A855F7?style=for-the-badge" alt="MIT + NO CLAUDE License"/></a>
@@ -33,7 +33,7 @@
 >
 > **我们偏不信邪——直接从零行手搓了一整套裸金属推理引擎！**
 >
-> **QiangDong-V100 `v1.0.0`** 把一台老旧双路 X99 主板上的 **两张高性价比 Tesla V100 PCIe 32GB**，直接压榨成了支持 **1,048,576（1M）超长上下文、1920×1080 全高清视觉 OCR、C4 四路并发 `195.8 tok/s` 无损投机解码** 的生产级 AI 算力怪兽——全量 **512 个 MoE 专家 `100.0%` 热驻 HBM2 显存（零 PCIe 换入）**，纯 Rust **零第三方 Crate**，**`662 / 662` 个 Volta `sm_70` 内核全部通过 `0 bytes stack / 0 bytes register spill` 严格 SASS 审计！**
+> **QiangDong-V100 `v1.0.0`** 把一台老旧双路 X99 主板上的 **两张高性价比 Tesla V100 PCIe 32GB**，直接压榨成了支持 **1,048,576（1M）超长上下文、1920×1080 全高清视觉 OCR、C4 四路并发 `195.8 tok/s` 无损投机解码** 的生产级 AI 算力怪兽——全量 **512 个 MoE 专家 `100.0%` 热驻 HBM2 显存（零 PCIe 换入）**，纯 Rust **零第三方 Crate**，**`664 / 664` 个 Volta `sm_70` 内核全部通过 `0 bytes stack / 0 bytes register spill` 严格 SASS 审计！**
 
 ---
 
@@ -47,7 +47,7 @@
 | **原生最大上下文窗口** | **`1,048,576` tokens (1M)**（**128K 双针 NIAH PASS @ `28.7 tok/s`**） | `34 B/tok` 池化 Indexer + `8.45 GB` 主机内存分页 `Q8_0` KV |
 | **MoE 专家显存驻留率（含 1M）** | **`100.0% Hot`（`20,992 / 20,992` 全热，`SOA=41L`）** | `4×32K` 与 **`1×1M`** 两种模式均**零 PCIe 换出** |
 | **全高清多模态视觉 OCR** | **`1920×1080` (`2,138` tok) — `100%` 逐字零误差 + 四角定位** | `SigLIP2` `O(1)` 6 MiB Flash-MHA + 精确交错 3D `IM-RoPE` |
-| **Volta `sm_70` 内核品质** | **`662 / 662` 全零栈 / 全零寄存器溢出 (`0 Spill`)** | 原生 CUDA 12.4 + 纯 Rust（`0` 编译警告，`19/19` 单测全通） |
+| **Volta `sm_70` 内核品质** | **`664 / 664` 全零栈 / 全零寄存器溢出 (`0 Spill`)** | 原生 CUDA 12.4 + 纯 Rust（`0` 编译警告，`19/19` 单测全通） |
 | **生产级 API 协议兼容** | **OpenAI `/v1/chat/completions` + Anthropic `/v1/messages`** | SSE 流式、原生并发工具调用、视觉 Base64/URL、思考防截断 |
 
 ---
@@ -106,7 +106,7 @@ QiangDong-V100 专为 **无 NVLink（`P2P = 0`）的平民级双卡 V100 PCIe �
 | **双卡互联拓扑** | 跨 QPI `SYS`（`GPU 0 → NUMA 0`，`GPU 1 → NUMA 1`，**`P2P = 0`**） | PCIe Gen3 ×16 聚合 **`21.18 / 22.13 GB/s`** · 锁页邮箱 **`15.16 µs/hop`**（比 `cudaMemcpyPeer` 快 **`2.55×`**） |
 | **CPU** | 双路 Intel Xeon E5 Haswell-EP（X99，`24–32` 核 / `48` 线程，AVX2+FMA3） | 主控绑定 Socket-0 + 多核并行 AVX2/FMA3 Engram 查表与 `O(N)` LUT 汇聚 |
 | **主机内存** | **`256 GB` 双路 NUMA DDR3-1333 ECC 内存**（每路 `128 GB`） | 托管 4 层 `RAM-IQ4_NL` Engram（**`0.00 ms`** 停顿）+ 仅占 **`8.45 GB`**（`3.3%`）即可承载 **1M 完整 DSA KV** |
-| **编译与运行栈** | Ubuntu Linux · CUDA 12.4 (`sm_70`) · GCC 13 · Rust Stable | **零外部 Cargo 依赖** · `RUSTFLAGS='-D warnings'` 零警告 · **`662/662` 全零溢出 SASS** |
+| **编译与运行栈** | Ubuntu Linux · CUDA 12.4 (`sm_70`) · GCC 13 · Rust Stable | **零外部 Cargo 依赖** · `RUSTFLAGS='-D warnings'` 零警告 · **`664/664` 全零溢出 SASS** |
 
 ---
 
@@ -159,7 +159,7 @@ cd QiangDong-V100
 # 可选：针对双路 X99 + 双 V100 做底层 PCIe 4096B 与核频调优
 sudo bash scripts/hw_tune_x99.sh
 
-# 一键编译：原生 sm_70 CUDA + 662/662 零溢出 SASS 强审计 + 纯 Rust 零警告 + 19/19 单测
+# 一键编译：原生 sm_70 CUDA + 664/664 零溢出 SASS 强审计 + 纯 Rust 零警告 + 19/19 单测
 RUSTFLAGS='-D warnings' bash scripts/build_v100.sh
 ```
 

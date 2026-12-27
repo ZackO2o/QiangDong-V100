@@ -951,7 +951,7 @@ fn parse_hy41_tool_arg_value(raw: &str) -> JsonValue {
     JsonValue::String(raw.to_string())
 }
 
-fn parse_hy41_tool_calls(raw: &str) -> (String, Vec<ParsedHy41ToolCall>) {
+fn parse_hy41_tool_calls_checked(raw: &str, allowed_names: Option<&[String]>) -> (String, Vec<ParsedHy41ToolCall>) {
     const TCS_OPEN: &str = "<tool_calls:opensource>";
     const TCS_CLOSE: &str = "</tool_calls:opensource>";
     const TC_OPEN: &str = "<tool_call:opensource>";
@@ -960,6 +960,11 @@ fn parse_hy41_tool_calls(raw: &str) -> (String, Vec<ParsedHy41ToolCall>) {
     const AK_CLOSE: &str = "</arg_key:opensource>";
     const AV_OPEN: &str = "<arg_value:opensource>";
     const AV_CLOSE: &str = "</arg_value:opensource>";
+
+    // Never parse/emit tool calls if an explicit empty allowlist was provided!
+    if matches!(allowed_names, Some(list) if list.is_empty()) {
+        return (raw.to_string(), Vec::new());
+    }
 
     let first_tag = match (raw.find(TCS_OPEN), raw.find(TC_OPEN)) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -994,9 +999,22 @@ fn parse_hy41_tool_calls(raw: &str) -> (String, Vec<ParsedHy41ToolCall>) {
         } else {
             (body, "")
         };
-        let name = name_raw.trim().to_string();
-        if name.is_empty() {
+        let mut name = name_raw.trim().to_string();
+        if name.is_empty() || name.contains('<') || name.contains('>') || name.chars().any(|c| c.is_whitespace()) {
             continue;
+        }
+        if let Some(allow) = allowed_names {
+            if !allow.iter().any(|a| a == &name) {
+                if let Some(stripped) = name.strip_prefix("functions.") {
+                    if allow.iter().any(|a| a == stripped) {
+                        name = stripped.to_string();
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
         }
         let mut map = BTreeMap::new();
         while let Some(ks) = kv_rest.find(AK_OPEN) {
@@ -1021,6 +1039,20 @@ fn parse_hy41_tool_calls(raw: &str) -> (String, Vec<ParsedHy41ToolCall>) {
         calls.push(ParsedHy41ToolCall { name, args_json, args_obj });
     }
     (prefix, calls)
+}
+
+fn extract_tool_names_from_json(tools_json: &[String]) -> Vec<String> {
+    let mut names = Vec::with_capacity(tools_json.len());
+    for tj in tools_json {
+        if let Ok(v) = JsonValue::parse(tj) {
+            if let Some(n) = v.get("name").and_then(|x| x.as_str()) {
+                if !n.is_empty() {
+                    names.push(n.to_string());
+                }
+            }
+        }
+    }
+    names
 }
 
 fn json_tool_args_to_pairs(val: Option<&JsonValue>) -> Vec<(String, String)> {
@@ -1235,6 +1267,44 @@ fn parse_anthropic_hy41_messages(jv: &JsonValue, raw_images: &mut Vec<RgbImage>)
     Ok(out)
 }
 
+fn hy41_inject_no_tools_runtime_note(messages: &mut Vec<Hy41ChatMessage>, explicit_empty_tools: bool) {
+    let sys_mentions_tools = messages.iter().any(|m| {
+        if m.role != "system" {
+            return false;
+        }
+        let low = m.content.to_ascii_lowercase();
+        low.contains("tool")
+            || low.contains("pwsh")
+            || low.contains("powershell")
+            || low.contains("bash")
+            || low.contains("shell")
+            || low.contains("function")
+            || low.contains("execute")
+            || low.contains("invoke")
+            || low.contains("command")
+            || m.content.contains("工具")
+            || m.content.contains("命令")
+            || m.content.contains("函数")
+    });
+    if !explicit_empty_tools && !sys_mentions_tools {
+        return;
+    }
+    const NOTE: &str = "\n\n[Runtime Note: No external tools or function-calling endpoints are attached to this session. Do NOT emit <tool_call> or DSML/XML markup, and do NOT claim to have executed any command or fabricate execution output. Clearly state that no executable tool is available in this session, and provide the command or script as plain text if helpful.]";
+    if let Some(first) = messages.first_mut() {
+        if first.role == "system" {
+            first.content.push_str(NOTE);
+            return;
+        }
+    }
+    messages.insert(0, Hy41ChatMessage {
+        role: "system".into(),
+        content: NOTE.trim_start().to_string(),
+        reasoning: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+    });
+}
+
 fn inject_tool_choice_hint(messages: &mut Vec<Hy41ChatMessage>, hint: Option<String>) {
     let Some(h) = hint else { return; };
     if let Some(first) = messages.first_mut() {
@@ -1301,9 +1371,9 @@ fn hy41_graceful_close_think(
     rng: &mut u64,
 ) -> qd_core::Result<(usize, u32)> {
     let cue = if fence_open {
-        "\n```\n\nI have finished planning and will now write the complete final answer.\n"
+        "\n```\n\nI have finished planning and will now write the complete, concise final answer.\n"
     } else {
-        "\n\nI have finished planning and will now write the complete final answer.\n"
+        "\n\nI have finished planning and will now write the complete, concise final answer.\n"
     };
     let mut close_toks = engine.tokenizer.encode(cue);
     close_toks.push(end_id);
@@ -1342,19 +1412,48 @@ fn hy41_resolve_thinking_config(jv: &JsonValue, max_tokens: usize) -> (bool, usi
     (true, resolve_hy41_thinking_budget(explicit, max_tokens, effort))
 }
 
-fn hy41_resolve_enable_thinking(jv: &JsonValue) -> bool {
-    let effort = jv.get("reasoning_effort").and_then(|v| v.as_str()).unwrap_or("default");
-    if effort == "no_think" || effort == "none" {
-        return false;
+fn hy41_parse_thinking_val(v: &JsonValue) -> Option<bool> {
+    if let Some(b) = v.as_bool() {
+        return Some(b);
     }
-    if let Some(b) = jv
-        .get("chat_template_kwargs")
-        .and_then(|kw| kw.get("enable_thinking"))
-        .and_then(|v| v.as_bool())
-    {
+    if let Some(t) = v.get("type").and_then(|x| x.as_str()) {
+        return match t {
+            "disabled" | "off" | "none" => Some(false),
+            "enabled" | "adaptive" | "on" => Some(true),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn hy41_resolve_enable_thinking(jv: &JsonValue) -> bool {
+    if let Some(effort) = jv.get("reasoning_effort").and_then(|v| v.as_str()) {
+        let e = effort.trim().to_ascii_lowercase();
+        if e == "off" || e == "no_think" || e == "none" || e == "disabled" {
+            return false;
+        }
+    }
+    if let Some(kw) = jv.get("chat_template_kwargs") {
+        if let Some(b) = kw.get("enable_thinking").and_then(|v| v.as_bool()) {
+            return b;
+        }
+        if let Some(b) = kw.get("thinking").and_then(hy41_parse_thinking_val) {
+            return b;
+        }
+        if let Some(e) = kw.get("reasoning_effort").and_then(|v| v.as_str()) {
+            let el = e.trim().to_ascii_lowercase();
+            if el == "off" || el == "no_think" || el == "none" || el == "disabled" {
+                return false;
+            }
+        }
+    }
+    if let Some(b) = jv.get("enable_thinking").and_then(|v| v.as_bool()) {
         return b;
     }
-    jv.get("enable_thinking").and_then(|v| v.as_bool()).unwrap_or(true)
+    if let Some(b) = jv.get("thinking").and_then(hy41_parse_thinking_val) {
+        return b;
+    }
+    true
 }
 
 fn hy41_apply_stop_strings(acc: &mut String, piece: &str, stops: &[String]) -> (String, bool) {
@@ -2061,6 +2160,10 @@ fn handle_hy41_openai_chat(stream: &mut TcpStream, body_str: &str, h: &Hy41Serve
     let (enable_thinking, think_budget) = hy41_resolve_thinking_config(&jv, sp.max_tokens);
 
     let (tools_json, tool_hint) = extract_openai_tools_json(&jv);
+    let has_tools = !tools_json.is_empty();
+    let explicit_empty_tools = !has_tools && (jv.get("tools").is_some() || jv.get("tool_choice").and_then(|v| v.as_str()) == Some("none"));
+    let allowed_tools = extract_tool_names_from_json(&tools_json);
+    sp.ban_tool_tokens = !has_tools;
     let mut raw_images: Vec<RgbImage> = Vec::new();
     let mut messages = match jv.get("messages").and_then(|v| v.as_array()) {
         Some(arr) => match parse_openai_hy41_messages(arr, &mut raw_images) {
@@ -2072,7 +2175,23 @@ fn handle_hy41_openai_chat(stream: &mut TcpStream, body_str: &str, h: &Hy41Serve
     if messages.is_empty() {
         return write_json(stream, 400, &json_err("messages must be a non-empty array"));
     }
-    inject_tool_choice_hint(&mut messages, tool_hint);
+    let total_text_bytes: usize = messages.iter().map(|m| m.content.len()).sum();
+    if raw_images.is_empty() && total_text_bytes > h.slot_ctx.saturating_mul(48) {
+        let est_toks = (total_text_bytes / 4).max(h.slot_ctx + 1);
+        return write_json(
+            stream,
+            400,
+            &json_err(&format!(
+                "Prompt length ~{} tokens ({} bytes) exceeds slot context limit {}",
+                est_toks, total_text_bytes, h.slot_ctx
+            )),
+        );
+    }
+    if has_tools {
+        inject_tool_choice_hint(&mut messages, tool_hint);
+    } else {
+        hy41_inject_no_tools_runtime_note(&mut messages, explicit_empty_tools);
+    }
 
     let _guard = ActiveReqGuard::enter(&h.metrics);
     let (reply_tx, reply_rx) = mpsc::channel();
@@ -2120,7 +2239,7 @@ fn handle_hy41_openai_chat(stream: &mut TcpStream, body_str: &str, h: &Hy41Serve
                     if tok_id == 120_030 || text == "</think:opensource>" { in_think = false; continue; }
                     if tok_id == 120_029 || text == "<think:opensource>" { in_think = true; continue; }
                     if text.is_empty() { continue; }
-                    if !in_think {
+                    if has_tools && !in_think {
                         if in_tool_buf {
                             tool_buf.push_str(&text);
                             continue;
@@ -2158,8 +2277,8 @@ fn handle_hy41_openai_chat(stream: &mut TcpStream, body_str: &str, h: &Hy41Serve
                 }
             }
         }
-        if !tool_buf.is_empty() {
-            let (prefix, calls) = parse_hy41_tool_calls(&tool_buf);
+        if has_tools && !tool_buf.is_empty() {
+            let (prefix, calls) = parse_hy41_tool_calls_checked(&tool_buf, Some(&allowed_tools));
             if !prefix.is_empty() {
                 let esc = JsonValue::String(prefix).to_json_string();
                 let chunk = format!(
@@ -2227,7 +2346,11 @@ fn handle_hy41_openai_chat(stream: &mut TcpStream, body_str: &str, h: &Hy41Serve
                 }
             }
         }
-        let (clean_content, tool_calls) = parse_hy41_tool_calls(&content);
+        let (clean_content, tool_calls) = if has_tools {
+            parse_hy41_tool_calls_checked(&content, Some(&allowed_tools))
+        } else {
+            (content, Vec::new())
+        };
         let mut msg_map = BTreeMap::new();
         msg_map.insert("role".into(), JsonValue::String("assistant".into()));
         if !reasoning.is_empty() {
@@ -2304,6 +2427,10 @@ fn handle_hy41_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &Hy
     };
 
     let (tools_json, tool_hint) = extract_anthropic_tools_json(&jv);
+    let has_tools = !tools_json.is_empty();
+    let explicit_empty_tools = !has_tools && (jv.get("tools").is_some() || jv.get("tool_choice").and_then(|v| v.get("type")).and_then(|x| x.as_str()) == Some("none"));
+    let allowed_tools = extract_tool_names_from_json(&tools_json);
+    sp.ban_tool_tokens = !has_tools;
     let mut raw_images: Vec<RgbImage> = Vec::new();
     let mut messages = match parse_anthropic_hy41_messages(&jv, &mut raw_images) {
         Ok(m) => m,
@@ -2312,7 +2439,23 @@ fn handle_hy41_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &Hy
     if messages.is_empty() {
         return write_json(stream, 400, &json_err("messages must be a non-empty array"));
     }
-    inject_tool_choice_hint(&mut messages, tool_hint);
+    let total_text_bytes: usize = messages.iter().map(|m| m.content.len()).sum();
+    if raw_images.is_empty() && total_text_bytes > h.slot_ctx.saturating_mul(48) {
+        let est_toks = (total_text_bytes / 4).max(h.slot_ctx + 1);
+        return write_json(
+            stream,
+            400,
+            &json_err(&format!(
+                "Prompt length ~{} tokens ({} bytes) exceeds slot context limit {}",
+                est_toks, total_text_bytes, h.slot_ctx
+            )),
+        );
+    }
+    if has_tools {
+        inject_tool_choice_hint(&mut messages, tool_hint);
+    } else {
+        hy41_inject_no_tools_runtime_note(&mut messages, explicit_empty_tools);
+    }
 
     let _guard = ActiveReqGuard::enter(&h.metrics);
     let (reply_tx, reply_rx) = mpsc::channel();
@@ -2380,7 +2523,7 @@ fn handle_hy41_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &Hy
                         continue;
                     }
                     if text.is_empty() { continue; }
-                    if !in_think {
+                    if has_tools && !in_think {
                         if in_tool_buf {
                             tool_buf.push_str(&text);
                             continue;
@@ -2445,8 +2588,8 @@ fn handle_hy41_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &Hy
             let _ = stream.write_all(s.as_bytes());
             blk_idx += 1;
         }
-        if !tool_buf.is_empty() {
-            let (prefix, calls) = parse_hy41_tool_calls(&tool_buf);
+        if has_tools && !tool_buf.is_empty() {
+            let (prefix, calls) = parse_hy41_tool_calls_checked(&tool_buf, Some(&allowed_tools));
             if !prefix.is_empty() {
                 let ps = format!(
                     "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\nevent: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":{},\"delta\":{{\"type\":\"text_delta\",\"text\":{}}}}}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{}}}\n\n",
@@ -2509,7 +2652,11 @@ fn handle_hy41_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &Hy
                 }
             }
         }
-        let (clean_text, calls) = parse_hy41_tool_calls(&full_text);
+        let (clean_text, calls) = if has_tools {
+            parse_hy41_tool_calls_checked(&full_text, Some(&allowed_tools))
+        } else {
+            (full_text, Vec::new())
+        };
         let mut content_blocks = Vec::new();
         if !reasoning.is_empty() {
             let mut blk = BTreeMap::new();
@@ -2557,7 +2704,7 @@ mod tests {
     #[test]
     fn test_hy41_native_tool_call_parsing_and_schemas() {
         let raw = "Let me check that.<tool_calls:opensource><tool_call:opensource>run_shell<arg_key:opensource>command</arg_key:opensource><arg_value:opensource>ls -la</arg_value:opensource><arg_key:opensource>timeout</arg_key:opensource><arg_value:opensource>30</arg_value:opensource><arg_key:opensource>strict</arg_key:opensource><arg_value:opensource>true</arg_value:opensource></tool_call:opensource><tool_call:opensource>browser_click<arg_key:opensource>selector</arg_key:opensource><arg_value:opensource>#retry-btn</arg_value:opensource></tool_call:opensource></tool_calls:opensource>";
-        let (prefix, calls) = parse_hy41_tool_calls(raw);
+        let (prefix, calls) = parse_hy41_tool_calls_checked(raw, None);
         assert_eq!(prefix, "Let me check that.");
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].name, "run_shell");
@@ -2575,8 +2722,15 @@ mod tests {
 
         // Safety: max_tokens-truncated incomplete tool_call must NOT emit corrupted half-command!
         let trunc = "<tool_calls:opensource><tool_call:opensource>run_shell<arg_key:opensource>command</arg_key:opensource><arg_value:opensource>rm -rf /tmp/unfin";
-        let (_, tcalls) = parse_hy41_tool_calls(trunc);
+        let (_, tcalls) = parse_hy41_tool_calls_checked(trunc, None);
         assert!(tcalls.is_empty());
+
+        // Safety: malformed tool name containing tags & empty allowlist must NEVER emit tool_calls!
+        let bad = "<tool_calls:opensource><tool_call:opensource>functions.pwsh</arg_value:opensource></tool_call:opensource></tool_calls:opensource>";
+        let (_, bad_calls) = parse_hy41_tool_calls_checked(bad, Some(&["pwsh".to_string()]));
+        assert!(bad_calls.is_empty());
+        let (_, empty_calls) = parse_hy41_tool_calls_checked(raw, Some(&[]));
+        assert!(empty_calls.is_empty());
     }
 
     #[test]
@@ -2599,6 +2753,12 @@ mod tests {
         assert!(!hy41_resolve_enable_thinking(&j1));
         let j2 = JsonValue::parse(r#"{"reasoning_effort":"none","enable_thinking":true}"#).unwrap();
         assert!(!hy41_resolve_enable_thinking(&j2));
+        let j2b = JsonValue::parse(r#"{"reasoning_effort":"off"}"#).unwrap();
+        assert!(!hy41_resolve_enable_thinking(&j2b));
+        let j2c = JsonValue::parse(r#"{"thinking":false}"#).unwrap();
+        assert!(!hy41_resolve_enable_thinking(&j2c));
+        let j2d = JsonValue::parse(r#"{"chat_template_kwargs":{"thinking":false}}"#).unwrap();
+        assert!(!hy41_resolve_enable_thinking(&j2d));
         let j3 = JsonValue::parse(r#"{"chat_template_kwargs":{"enable_thinking":null},"enable_thinking":false}"#).unwrap();
         assert!(!hy41_resolve_enable_thinking(&j3));
         let j4 = JsonValue::parse(r#"{}"#).unwrap();

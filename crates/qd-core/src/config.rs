@@ -189,6 +189,7 @@ pub struct SamplingParams {
     pub loop_guard_ngram: usize,
     pub stop_strings: Vec<String>,
     pub control_vector_scale: Option<f32>,
+    pub ban_tool_tokens: bool,
 }
 
 impl Default for SamplingParams {
@@ -203,6 +204,7 @@ impl Default for SamplingParams {
             loop_guard_ngram: 24,
             stop_strings: Vec::new(),
             control_vector_scale: None,
+            ban_tool_tokens: false,
         }
     }
 }

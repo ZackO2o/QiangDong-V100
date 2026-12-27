@@ -6963,4 +6963,33 @@ int qd_hy41_host_kv_gather_pack(
     return (int)cudaGetLastError();
 }
 
+// Mask Hy4.1 native tool-call special tokens (120033..=120038, 120040..=120043) to -1e30f when no tools are declared.
+// Guarantees mathematically 0 tool-tag leaks, 0 malformed calls, and 0 empty-content stripped responses in no-tool mode!
+__global__ void __launch_bounds__(32)
+qd_hy41_mask_tool_logits_kernel(float* __restrict__ logits, int n_rows, int vocab_size) {
+    static constexpr int kBanned[10] = {
+        120033, 120034, 120035, 120036, 120037, 120038,
+        120040, 120041, 120042, 120043
+    };
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    if (row >= n_rows || tid >= 10) return;
+    int tok = kBanned[tid];
+    if (tok < vocab_size) {
+        logits[(size_t)row * (size_t)vocab_size + (size_t)tok] = -1e30f;
+    }
+}
+
+int qd_hy41_mask_tool_logits_f32(
+    QdRuntimeHandle* rt, int gpu_slot,
+    float* logits, int n_rows, int vocab_size
+) {
+    if (!rt || !logits || n_rows <= 0 || vocab_size <= 0) return -1;
+    cudaSetDevice(rt->gpu_ids[gpu_slot]);
+    qd_hy41_mask_tool_logits_kernel<<<n_rows, 32, 0, rt->compute_streams[gpu_slot]>>>(
+        logits, n_rows, vocab_size
+    );
+    return (int)cudaGetLastError();
+}
+
 } // extern "C"

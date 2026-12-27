@@ -2255,7 +2255,7 @@ impl Hy41Engine {
     /// Forward `tokens` at positions `[start_pos .. start_pos + tokens.len())` on slot `slot` (default 0).
     pub fn forward_chunk(&mut self, tokens: &[u32], start_pos: usize, n_logits: usize) -> Result<()> {
         let mut vis_cur = 0usize;
-        self.forward_chunk_slot_with_embeds(0, tokens, start_pos, n_logits, None, 120_017, &mut vis_cur)
+        self.forward_chunk_slot_with_embeds(0, tokens, start_pos, n_logits, None, 120_120, &mut vis_cur)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4168,7 +4168,7 @@ impl Hy41Engine {
         }
         let auto_mode = k_draft == 0;
         let max_df_k = df.max_draft_used;
-        let img_pad_id = self.tokenizer.token_to_id.get("<｜hy_image▁pad:opensource｜>").copied().unwrap_or(120_017);
+        let img_pad_id = self.tokenizer.token_to_id.get("<｜hy_image▁pad:opensource｜>").copied().unwrap_or(120_120);
         let vocab_u32 = self.cfg.vocab_size as u32;
 
         // Sync anchor tokens into per-slot sentinel-safe 4/6-Gram PLD before probing
@@ -4371,6 +4371,14 @@ impl Hy41Engine {
         }
         let t_vf0 = Instant::now();
         self.forward_batch_spec_verify_het(slot_ids, &verify_toks, &verify_pos, &s_lens)?;
+
+        // Mask Hy4.1 tool special tokens on GPU 0 for any no-tools user BEFORE argmax / D2H (< 0.5 us!)
+        for bi in 0..b {
+            if params[bi].ban_tool_tokens {
+                let row_ptr = unsafe { self.d_logits.add(user_offs[bi] * self.cfg.vocab_size) };
+                self.rt.hy41_mask_tool_logits(0, row_ptr, s_lens[bi], self.cfg.vocab_size)?;
+            }
+        }
 
         // Fast GPU argmax for greedy users (zero logit D2H!)
         let any_greedy = params.iter().any(|p| p.temperature <= 1e-4);
@@ -4585,7 +4593,7 @@ impl Hy41Engine {
         mrope_pos: Option<&[i32]>,
         rope_delta: i32,
     ) -> usize {
-        let img_pad_id = self.tokenizer.token_to_id.get("<｜hy_image▁pad:opensource｜>").copied().unwrap_or(120_017);
+        let img_pad_id = self.tokenizer.token_to_id.get("<｜hy_image▁pad:opensource｜>").copied().unwrap_or(120_120);
         let vocab_u32 = self.cfg.vocab_size as u32;
         if resume_pos == 0 {
             self.reset_slot(slot);
@@ -4628,7 +4636,7 @@ impl Hy41Engine {
         if pos >= n {
             return Ok((pos, true));
         }
-        let img_pad_id = self.tokenizer.token_to_id.get("<｜hy_image▁pad:opensource｜>").copied().unwrap_or(120_017);
+        let img_pad_id = self.tokenizer.token_to_id.get("<｜hy_image▁pad:opensource｜>").copied().unwrap_or(120_120);
         let ch = (n - pos).min(chunk_budget.clamp(1, self.moe_chunk));
         let is_last = pos + ch == n;
         let n_logits = if is_last { 1 } else { 0 };
@@ -4653,7 +4661,7 @@ impl Hy41Engine {
         if tokens.is_empty() {
             return Ok(());
         }
-        let img_pad_id = self.tokenizer.token_to_id.get("<｜hy_image▁pad:opensource｜>").copied().unwrap_or(120_017);
+        let img_pad_id = self.tokenizer.token_to_id.get("<｜hy_image▁pad:opensource｜>").copied().unwrap_or(120_120);
         let vocab_u32 = self.cfg.vocab_size as u32;
         self.kv_slots[slot].seq_tokens.truncate(pos);
         self.kv_slots[slot].cached_tokens.truncate(pos);
@@ -4690,6 +4698,9 @@ impl Hy41Engine {
     pub fn sample_from_logits_slot(&self, slot: usize, params: &SamplingParams, rng: &mut u64) -> Result<u32> {
         let v = self.cfg.vocab_size;
         let row = unsafe { self.d_logits.add(slot * v) };
+        if params.ban_tool_tokens {
+            self.rt.hy41_mask_tool_logits(0, row, 1, v)?;
+        }
         if params.temperature <= 1e-4 {
             return self.rt.argmax_f32(0, row, v);
         }
