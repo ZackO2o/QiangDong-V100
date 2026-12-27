@@ -1273,18 +1273,29 @@ fn hy41_inject_no_tools_runtime_note(messages: &mut Vec<Hy41ChatMessage>, explic
             return false;
         }
         let low = m.content.to_ascii_lowercase();
-        low.contains("tool")
-            || low.contains("pwsh")
+        low.contains("pwsh")
             || low.contains("powershell")
-            || low.contains("bash")
-            || low.contains("shell")
-            || low.contains("function")
-            || low.contains("execute")
-            || low.contains("invoke")
-            || low.contains("command")
-            || m.content.contains("工具")
-            || m.content.contains("命令")
-            || m.content.contains("函数")
+            || low.contains("run_shell")
+            || low.contains("tool_call")
+            || low.contains("<tool")
+            || low.contains("dsml")
+            || low.contains("bash tool")
+            || low.contains("shell tool")
+            || low.contains("you have a tool")
+            || low.contains("you have access to")
+            || low.contains("available tool")
+            || low.contains("call the tool")
+            || low.contains("use the tool")
+            || low.contains("use tool")
+            || low.contains("execute command")
+            || low.contains("run command")
+            || low.contains("invoke tool")
+            || low.contains("call function")
+            || (low.contains("tool") && (low.contains("shell") || low.contains("bash") || low.contains("terminal") || low.contains("execute") || low.contains("command")))
+            || m.content.contains("工具调用")
+            || m.content.contains("调用工具")
+            || m.content.contains("执行命令")
+            || m.content.contains("终端工具")
     });
     if !explicit_empty_tools && !sys_mentions_tools {
         return;
@@ -1452,7 +1463,13 @@ struct Hy41ServerHandle {
 }
 
 fn hy41_resolve_thinking_config(jv: &JsonValue, max_tokens: usize, long_artifact: bool) -> (bool, usize) {
-    let effort = jv.get("reasoning_effort").and_then(|v| v.as_str()).unwrap_or("high");
+    let effort = jv
+        .get("reasoning_effort")
+        .and_then(|v| v.as_str())
+        .or_else(|| jv.get("chat_template_kwargs").and_then(|kw| kw.get("reasoning_effort")).and_then(|v| v.as_str()))
+        .unwrap_or("high")
+        .trim()
+        .to_ascii_lowercase();
     let enable = hy41_resolve_enable_thinking(jv);
     if !enable {
         return (false, 0);
@@ -1463,7 +1480,7 @@ fn hy41_resolve_thinking_config(jv: &JsonValue, max_tokens: usize, long_artifact
         .or_else(|| jv.get("chat_template_kwargs").and_then(|kw| kw.get("thinking_budget")).and_then(|v| v.as_u64()))
         .or_else(|| jv.get("thinking").and_then(|th| th.get("budget_tokens")).and_then(|v| v.as_u64()))
         .unwrap_or(0) as usize;
-    (true, resolve_hy41_thinking_budget_ex(explicit, max_tokens, effort, long_artifact))
+    (true, resolve_hy41_thinking_budget_ex(explicit, max_tokens, &effort, long_artifact))
 }
 
 fn hy41_parse_thinking_val(v: &JsonValue) -> Option<bool> {
@@ -1743,9 +1760,16 @@ pub fn run_hy41_server(mut engine: Hy41Engine, bind_addr: &str) -> std::io::Resu
                         }
                         let mut utf8 = StreamUtf8Decoder::default();
                         let mut stop_buf = String::new();
+                        let avail_ctx = engine.slot_ctx.saturating_sub(n_prompt + 16);
+                        let eff_think_budget = if req.think_budget > 0 && avail_ctx > 1 {
+                            let ctx_reserve = (avail_ctx / 4).clamp(64, 512).min(avail_ctx - 1);
+                            req.think_budget.min(avail_ctx.saturating_sub(ctx_reserve).max(1))
+                        } else {
+                            req.think_budget
+                        };
                         let mut guard = ThinkingGuard::new_active(
                             req.enable_thinking,
-                            req.think_budget,
+                            eff_think_budget,
                             16,
                             Some(120_029),
                             Some(120_030),
@@ -2305,7 +2329,7 @@ fn handle_hy41_openai_chat(stream: &mut TcpStream, body_str: &str, h: &Hy41Serve
                             tool_buf.push_str(&text);
                             continue;
                         }
-                        if text.contains("<tool_calls:opensource>") || text.contains("<tool_call:opensource>") {
+                        if tok_id == 120_035 || tok_id == 120_033 || text.contains("<tool_calls:opensource>") || text.contains("<tool_call:opensource>") {
                             in_tool_buf = true;
                             tool_buf.push_str(&text);
                             continue;
@@ -2590,7 +2614,7 @@ fn handle_hy41_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &Hy
                             tool_buf.push_str(&text);
                             continue;
                         }
-                        if text.contains("<tool_calls:opensource>") || text.contains("<tool_call:opensource>") {
+                        if tok_id == 120_035 || tok_id == 120_033 || text.contains("<tool_calls:opensource>") || text.contains("<tool_call:opensource>") {
                             in_tool_buf = true;
                             tool_buf.push_str(&text);
                             continue;
