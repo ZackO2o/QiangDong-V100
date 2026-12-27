@@ -14,7 +14,7 @@ use qd_model::{
     BatchStreamEvent, Hy41Engine, PipelineBatchEngine, RgbImage, IMAGE_PLACEHOLDER,
 };
 use qd_tokenizer::{Hy41ChatMessage, Hy41ChatToolCall, StreamUtf8Decoder};
-use qd_spec::{clamp_thinking_budget, resolve_hy41_thinking_budget, GuardAction, ThinkingGuard};
+use qd_spec::{clamp_thinking_budget, resolve_hy41_thinking_budget_ex, GuardAction, ThinkingGuard};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -1336,8 +1336,62 @@ struct Hy41ActiveSlot {
     guard: ThinkingGuard,
     think_fence_open: bool,
     think_fence_tail: String,
+    think_markup_tail: String,
     skip_spec_once: bool,
     reply_tx: Sender<Hy41SchedEvent>,
+}
+
+/// Detect prompts requesting a long visual/markup artifact (SVG/HTML/webpage/canvas/diagram)
+/// whose final deliverable needs ~3,000 tokens after `</think>` at `max_tokens <= 4096`.
+fn hy41_is_long_artifact_prompt(messages: &[Hy41ChatMessage]) -> bool {
+    let Some(last_user) = messages.iter().rev().find(|m| m.role == "user") else {
+        return false;
+    };
+    let low = last_user.content.to_ascii_lowercase();
+    let has_word = |w: &str| -> bool {
+        let bytes = low.as_bytes();
+        let wb = w.as_bytes();
+        let mut i = 0usize;
+        while i + wb.len() <= bytes.len() {
+            if &bytes[i..i + wb.len()] == wb {
+                let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                let right_ok = i + wb.len() == bytes.len() || !bytes[i + wb.len()].is_ascii_alphanumeric();
+                if left_ok && right_ok {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    };
+    has_word("svg")
+        || has_word("html")
+        || has_word("webpage")
+        || has_word("website")
+        || has_word("canvas")
+        || low.contains("single html")
+        || low.contains("complete html")
+        || low.contains("矢量图")
+        || low.contains("网页")
+}
+
+/// Dynamic in-think safety net: if a `<= 4096` request begins drafting `<svg` or `<!doctype html`
+/// inside `<think:opensource>`, tighten `think_budget` to `1024` so the full markup never truncates!
+fn hy41_check_in_think_markup(guard: &mut ThinkingGuard, tail: &mut String, piece: &str, max_tokens: usize) {
+    if !guard.in_think || max_tokens > 4096 || guard.think_budget <= 1024 || piece.is_empty() {
+        return;
+    }
+    tail.push_str(&piece.to_ascii_lowercase());
+    if tail.contains("<svg") || tail.contains("<!doctype") || tail.contains("<html") {
+        guard.think_budget = guard.think_budget.min(1024);
+    }
+    if tail.len() > 24 {
+        let mut cut = tail.len() - 16;
+        while cut < tail.len() && !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail.drain(..cut);
+    }
 }
 
 /// Update markdown triple-backtick fence parity while streaming `<think:opensource>` text so
@@ -1397,7 +1451,7 @@ struct Hy41ServerHandle {
     dfly2_accepted: Arc<AtomicU64>,
 }
 
-fn hy41_resolve_thinking_config(jv: &JsonValue, max_tokens: usize) -> (bool, usize) {
+fn hy41_resolve_thinking_config(jv: &JsonValue, max_tokens: usize, long_artifact: bool) -> (bool, usize) {
     let effort = jv.get("reasoning_effort").and_then(|v| v.as_str()).unwrap_or("high");
     let enable = hy41_resolve_enable_thinking(jv);
     if !enable {
@@ -1409,7 +1463,7 @@ fn hy41_resolve_thinking_config(jv: &JsonValue, max_tokens: usize) -> (bool, usi
         .or_else(|| jv.get("chat_template_kwargs").and_then(|kw| kw.get("thinking_budget")).and_then(|v| v.as_u64()))
         .or_else(|| jv.get("thinking").and_then(|th| th.get("budget_tokens")).and_then(|v| v.as_u64()))
         .unwrap_or(0) as usize;
-    (true, resolve_hy41_thinking_budget(explicit, max_tokens, effort))
+    (true, resolve_hy41_thinking_budget_ex(explicit, max_tokens, effort, long_artifact))
 }
 
 fn hy41_parse_thinking_val(v: &JsonValue) -> Option<bool> {
@@ -1700,6 +1754,7 @@ pub fn run_hy41_server(mut engine: Hy41Engine, bind_addr: &str) -> std::io::Resu
                         let mut cur_pos = n_prompt;
                         let mut think_fence_open = false;
                         let mut think_fence_tail = String::new();
+                        let mut think_markup_tail = String::new();
                         let mut skip_spec_once = false;
                         match guard.observe(first_tok) {
                             GuardAction::ForceCloseThink(end_id) => {
@@ -1731,6 +1786,7 @@ pub fn run_hy41_server(mut engine: Hy41Engine, bind_addr: &str) -> std::io::Resu
                         let raw_piece = utf8.push_bytes(&engine.tokenizer.decode_token_bytes(emit_tok));
                         if guard.in_think {
                             hy41_update_fence_parity(&mut think_fence_open, &mut think_fence_tail, &raw_piece);
+                            hy41_check_in_think_markup(&mut guard, &mut think_markup_tail, &raw_piece, req.params.max_tokens);
                         }
                         let (piece, hit_stop) = hy41_apply_stop_strings(&mut stop_buf, &raw_piece, &req.params.stop_strings);
                         let send_ok = if !piece.is_empty() || !hit_stop {
@@ -1757,6 +1813,7 @@ pub fn run_hy41_server(mut engine: Hy41Engine, bind_addr: &str) -> std::io::Resu
                             guard,
                             think_fence_open,
                             think_fence_tail,
+                            think_markup_tail,
                             skip_spec_once,
                             reply_tx: req.reply_tx,
                         });
@@ -1818,6 +1875,7 @@ pub fn run_hy41_server(mut engine: Hy41Engine, bind_addr: &str) -> std::io::Resu
                                 let raw_p = a.utf8.push_bytes(&engine.tokenizer.decode_token_bytes(t));
                                 if was_in_think {
                                     hy41_update_fence_parity(&mut a.think_fence_open, &mut a.think_fence_tail, &raw_p);
+                                    hy41_check_in_think_markup(&mut a.guard, &mut a.think_markup_tail, &raw_p, a.params.max_tokens);
                                 }
                                 let (p, hit_stop) = hy41_apply_stop_strings(&mut a.stop_buf, &raw_p, &a.params.stop_strings);
                                 if (!p.is_empty() || !hit_stop) && a.reply_tx.send(Hy41SchedEvent::Token(t, p)).is_err() {
@@ -1909,6 +1967,7 @@ pub fn run_hy41_server(mut engine: Hy41Engine, bind_addr: &str) -> std::io::Resu
                                         let raw_p = a.utf8.push_bytes(&engine.tokenizer.decode_token_bytes(emit_b));
                                         if was_in_think && a.guard.in_think {
                                             hy41_update_fence_parity(&mut a.think_fence_open, &mut a.think_fence_tail, &raw_p);
+                                            hy41_check_in_think_markup(&mut a.guard, &mut a.think_markup_tail, &raw_p, a.params.max_tokens);
                                         }
                                         let (p, hit_stop) = hy41_apply_stop_strings(&mut a.stop_buf, &raw_p, &a.params.stop_strings);
                                         if (!p.is_empty() || !hit_stop) && a.reply_tx.send(Hy41SchedEvent::Token(emit_b, p)).is_err() {
@@ -2013,6 +2072,7 @@ pub fn run_hy41_server(mut engine: Hy41Engine, bind_addr: &str) -> std::io::Resu
                 let raw_piece = a.utf8.push_bytes(&engine.tokenizer.decode_token_bytes(emit_t));
                 if was_in_think && a.guard.in_think {
                     hy41_update_fence_parity(&mut a.think_fence_open, &mut a.think_fence_tail, &raw_piece);
+                    hy41_check_in_think_markup(&mut a.guard, &mut a.think_markup_tail, &raw_piece, a.params.max_tokens);
                 }
                 let (piece, hit_stop) = hy41_apply_stop_strings(&mut a.stop_buf, &raw_piece, &a.params.stop_strings);
                 let closed = if !piece.is_empty() || !hit_stop {
@@ -2157,7 +2217,6 @@ fn handle_hy41_openai_chat(stream: &mut TcpStream, body_str: &str, h: &Hy41Serve
         Err(msg) => return write_json(stream, 400, &json_err(msg)),
     };
     sp.stop_strings = parse_stop_strings(jv.get("stop"));
-    let (enable_thinking, think_budget) = hy41_resolve_thinking_config(&jv, sp.max_tokens);
 
     let (tools_json, tool_hint) = extract_openai_tools_json(&jv);
     let has_tools = !tools_json.is_empty();
@@ -2175,6 +2234,8 @@ fn handle_hy41_openai_chat(stream: &mut TcpStream, body_str: &str, h: &Hy41Serve
     if messages.is_empty() {
         return write_json(stream, 400, &json_err("messages must be a non-empty array"));
     }
+    let long_artifact = hy41_is_long_artifact_prompt(&messages);
+    let (enable_thinking, think_budget) = hy41_resolve_thinking_config(&jv, sp.max_tokens, long_artifact);
     let total_text_bytes: usize = messages.iter().map(|m| m.content.len()).sum();
     if raw_images.is_empty() && total_text_bytes > h.slot_ctx.saturating_mul(48) {
         let est_toks = (total_text_bytes / 4).max(h.slot_ctx + 1);
@@ -2415,16 +2476,6 @@ fn handle_hy41_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &Hy
         .and_then(|v| v.as_str())
         .map(|s| s == "enabled")
         .unwrap_or(false);
-    let think_budget = if enable_thinking {
-        let explicit = jv
-            .get("thinking")
-            .and_then(|th| th.get("budget_tokens"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
-        resolve_hy41_thinking_budget(explicit, sp.max_tokens, "high")
-    } else {
-        0
-    };
 
     let (tools_json, tool_hint) = extract_anthropic_tools_json(&jv);
     let has_tools = !tools_json.is_empty();
@@ -2439,6 +2490,17 @@ fn handle_hy41_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &Hy
     if messages.is_empty() {
         return write_json(stream, 400, &json_err("messages must be a non-empty array"));
     }
+    let long_artifact = hy41_is_long_artifact_prompt(&messages);
+    let think_budget = if enable_thinking {
+        let explicit = jv
+            .get("thinking")
+            .and_then(|th| th.get("budget_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        resolve_hy41_thinking_budget_ex(explicit, sp.max_tokens, "high", long_artifact)
+    } else {
+        0
+    };
     let total_text_bytes: usize = messages.iter().map(|m| m.content.len()).sum();
     if raw_images.is_empty() && total_text_bytes > h.slot_ctx.saturating_mul(48) {
         let est_toks = (total_text_bytes / 4).max(h.slot_ctx + 1);

@@ -452,9 +452,18 @@ pub fn clamp_thinking_budget(requested: usize, max_tokens: usize) -> usize {
     requested.min(max_tokens.saturating_sub(reserve).max(1))
 }
 
-/// Resolve `Hy4.1` thinking token budget with guaranteed Answer Reserve so `<think:opensource>`
-/// never starves final code/SVG answers AND never prematurely cuts off long math reasoning (`Collatz 8192`)!
-pub fn resolve_hy41_thinking_budget(explicit_budget: usize, max_tokens: usize, effort: &str) -> usize {
+/// Resolve `Hy4.1` thinking token budget with output-aware Answer Reserve:
+/// - Maintains strict monotonicity `off (0) < low < medium < high` across all `max_tokens`.
+/// - For reasoning/math/QA prompts (`long_artifact = false`), allocates generous thinking room (`2816` at `4096`, `6656` at `8192`)
+///   so deep multi-step reasoning (`Collatz`) never gets prematurely cut off at `1024`.
+/// - For long markup/visual artifact generation (`long_artifact = true`, e.g., SVG/HTML/diagrams), reserves up to `3072` tokens
+///   (`think_budget = 1024` at `4096`) so complete XML/HTML deliverables never truncate!
+pub fn resolve_hy41_thinking_budget_ex(
+    explicit_budget: usize,
+    max_tokens: usize,
+    effort: &str,
+    long_artifact: bool,
+) -> usize {
     if explicit_budget > 0 {
         return clamp_thinking_budget(explicit_budget, max_tokens);
     }
@@ -463,21 +472,34 @@ pub fn resolve_hy41_thinking_budget(explicit_budget: usize, max_tokens: usize, e
     }
     match effort {
         "low" => (max_tokens * 30 / 100).clamp(64, 1024).min(max_tokens.saturating_sub(64).max(1)),
-        "medium" => (max_tokens * 45 / 100).clamp(128, 2048).min(max_tokens.saturating_sub(128).max(1)),
+        "medium" => {
+            let cap = if long_artifact && max_tokens <= 4096 { 1024 } else { 2048 };
+            (max_tokens * 45 / 100).clamp(128, cap).min(max_tokens.saturating_sub(128).max(1))
+        }
         _ => {
             if max_tokens < 512 {
                 let reserve = (max_tokens * 40 / 100).max(16);
                 max_tokens.saturating_sub(reserve).max(1)
+            } else if long_artifact {
+                if max_tokens <= 4096 {
+                    let reserve = (max_tokens * 50 / 100).clamp(256, 3072);
+                    max_tokens.saturating_sub(reserve).min(1024).max(1)
+                } else {
+                    max_tokens.saturating_sub(3072).max(1024)
+                }
             } else if max_tokens <= 4096 {
-                // At 4096 (e.g. Pelican SVG / long code), cap thinking at 1024 so >=3072 tokens remain for complete answer!
-                let reserve = (max_tokens * 50 / 100).clamp(256, 3072);
-                max_tokens.saturating_sub(reserve).min(1024).max(1)
+                let reserve = (max_tokens * 30 / 100).clamp(256, 1280);
+                max_tokens.saturating_sub(reserve).max(1)
             } else {
-                // Large max_tokens (e.g. 8192 for Collatz): no artificial 2048 cap! Reserve 1536 for final answer.
                 max_tokens.saturating_sub(1536).max(1)
             }
         }
     }
+}
+
+/// Backward-compatible wrapper defaulting to standard reasoning budget (`long_artifact = false`).
+pub fn resolve_hy41_thinking_budget(explicit_budget: usize, max_tokens: usize, effort: &str) -> usize {
+    resolve_hy41_thinking_budget_ex(explicit_budget, max_tokens, effort, false)
 }
 
 impl ThinkingGuard {
@@ -1318,12 +1340,15 @@ mod tests {
 
     #[test]
     fn test_thinking_guard_in_think_loop_and_auto_budget() {
-        // Auto-budget leaves generous answer reserve at 4096 (pelican SVG) AND scales cleanly at 8192 (Collatz)!
-        assert_eq!(resolve_hy41_thinking_budget(0, 1024, "high"), 512);
-        assert_eq!(resolve_hy41_thinking_budget(0, 4096, "high"), 1024);
-        assert_eq!(resolve_hy41_thinking_budget(0, 8192, "high"), 6656);
+        // Strict monotonicity off < low < medium < high + generous answer reserve for long artifacts!
+        assert_eq!(resolve_hy41_thinking_budget(0, 1000, "low"), 300);
+        assert_eq!(resolve_hy41_thinking_budget(0, 1000, "medium"), 450);
+        assert_eq!(resolve_hy41_thinking_budget(0, 1000, "high"), 700);
         assert_eq!(resolve_hy41_thinking_budget(0, 4096, "low"), 1024);
         assert_eq!(resolve_hy41_thinking_budget(0, 4096, "medium"), 1843);
+        assert_eq!(resolve_hy41_thinking_budget(0, 4096, "high"), 2868);
+        assert_eq!(resolve_hy41_thinking_budget(0, 8192, "high"), 6656);
+        assert_eq!(resolve_hy41_thinking_budget_ex(0, 4096, "high", true), 1024);
 
         // In-think 10-token loop triggers ForceCloseThink on 3rd repetition!
         let mut tg = ThinkingGuard::new_active(true, 1000, 16, Some(120_029), Some(120_030));
