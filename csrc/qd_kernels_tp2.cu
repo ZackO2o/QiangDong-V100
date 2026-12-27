@@ -32,6 +32,10 @@ qd_pack_f32_to_fp16_kernel(const float* __restrict__ src, half* __restrict__ dst
     int n4 = count >> 2;
     if (i4 < n4) {
         float4 v = __ldg(&((const float4*)src)[i4]);
+        v.x = fminf(fmaxf(v.x, -65504.0f), 65504.0f);
+        v.y = fminf(fmaxf(v.y, -65504.0f), 65504.0f);
+        v.z = fminf(fmaxf(v.z, -65504.0f), 65504.0f);
+        v.w = fminf(fmaxf(v.w, -65504.0f), 65504.0f);
         half2 h0 = __floats2half2_rn(v.x, v.y);
         half2 h1 = __floats2half2_rn(v.z, v.w);
         uint2 out = {*reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1)};
@@ -39,7 +43,10 @@ qd_pack_f32_to_fp16_kernel(const float* __restrict__ src, half* __restrict__ dst
     } else {
         int base = n4 << 2;
         int rem = i4 - n4;
-        if (base + rem < count) dst[base + rem] = __float2half(src[base + rem]);
+        if (base + rem < count) {
+            float cl = fminf(fmaxf(src[base + rem], -65504.0f), 65504.0f);
+            dst[base + rem] = __float2half_rn(cl);
+        }
     }
 }
 
@@ -903,11 +910,13 @@ int qd_stage_handoff_gpu0_to_gpu1_f32(
         int n_chunks = (int)((total + chunk_cap - 1ULL) / chunk_cap);
 
         cudaSetDevice(rt->gpu_ids[0]);
-        qd_pack_f32_to_fp16_kernel<<<(unsigned)((total + 255ULL) >> 8), 256, 0, rt->compute_streams[0]>>>(
+        size_t n4_grid = (((total + 3ULL) >> 2) + 255ULL) >> 8;
+        qd_pack_f32_to_fp16_kernel<<<(unsigned)n4_grid, 256, 0, rt->compute_streams[0]>>>(
             src_gpu0, d_src16, count
         );
         cudaEventRecord(rt->comp_done[0][0], rt->compute_streams[0]);
         cudaStreamWaitEvent(rt->dma_streams[0], rt->comp_done[0][0], 0);
+        cudaStreamWaitEvent(rt->dma_streams[0], rt->mirror_done[1][0], 0);
         {
             size_t c0 = (chunk_cap <= total) ? chunk_cap : total;
             cudaMemcpyAsync(pin16[0], d_src16, c0 * sizeof(half), cudaMemcpyDeviceToHost, rt->dma_streams[0]);
@@ -941,7 +950,7 @@ int qd_stage_handoff_gpu0_to_gpu1_f32(
             dst_used[slot] = true;
         }
         cudaSetDevice(rt->gpu_ids[1]);
-        qd_unpack_fp16_to_f32_kernel<<<(unsigned)((total + 255ULL) >> 8), 256, 0, rt->compute_streams[1]>>>(
+        qd_unpack_fp16_to_f32_kernel<<<(unsigned)n4_grid, 256, 0, rt->compute_streams[1]>>>(
             d_dst16, dst_gpu1, count
         );
         cudaEventRecord(rt->mirror_done[1][0], rt->compute_streams[1]);

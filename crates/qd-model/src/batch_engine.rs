@@ -2842,7 +2842,8 @@ impl PipelineBatchEngine {
                 let mut sm = QdSampleMeta::default();
                 for (bi, &sid) in sids.iter().enumerate() {
                     if let Some(sl) = sls[sid].as_ref() {
-                        let inv_t = if sl.params.temperature <= 0.0 { 0.0 } else { 1.0 / sl.params.temperature };
+                        // Treat ultra-tiny temperature <= 1e-4 as exact greedy (prevents 1.0/temp -> +Inf/NaN!)
+                        let inv_t = if sl.params.temperature <= 1e-4 { 0.0 } else { 1.0 / sl.params.temperature };
                         let sp = start_poss.get(bi).copied().unwrap_or(sl.seq_len as i32) as u64;
                         for step in 0..spec_s {
                             let row = bi * spec_s + step;
@@ -3701,8 +3702,12 @@ impl PipelineBatchEngine {
         let hc_dim = self.cfg.hc_count * h;
         let d_h4 = last_stage.arena.d_h4;
 
-        // Feed tail <= 2048 prompt pairs (R_target[pos], emb(prompt[pos+1])) in 64-tok Volta HMMA batches!
-        let keep_start = prompt_len.saturating_sub(2048);
+        // Feed tail <= 2048 prompt pairs (or ALL post-cache tokens when MTP KV was restored from park cache -> 0 gap!)
+        let keep_start = if sl.mtp_park_restored {
+            sl.cached_prefix_tokens
+        } else {
+            prompt_len.saturating_sub(2048)
+        };
         let feed_start = chunk_start.max(keep_start);
         let feed_end = (chunk_start + chunk_len).min(prompt_len.saturating_sub(1));
         if feed_start < feed_end {
