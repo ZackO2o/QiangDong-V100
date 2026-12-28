@@ -595,104 +595,6 @@ struct QdPrefetchWorkerState {
 };
 static QdPrefetchWorkerState g_pref_state;
 
-static void run_prefetch_cold_on_gpu(
-    QdRuntimeHandle* rt,
-    int gpu_slot,
-    void* d_pref_gate,
-    void* d_pref_up,
-    void* d_pref_down,
-    const uint8_t* gate_raw,
-    const uint8_t* up_raw,
-    const uint8_t* down_raw,
-    size_t gate_eb, size_t up_eb, size_t down_eb,
-    const int32_t* eids, int count
-) {
-    if (count <= 0) return;
-    qd_pin_thread_to_gpu_numa(rt->gpu_ids[gpu_slot]);
-    cudaSetDevice(rt->gpu_ids[gpu_slot]);
-    cudaStream_t dma_st = rt->dma_streams[gpu_slot];
-
-    // Hardware-side wait: never overwrite d_pref_* until previous layer's MoE compute finished reading it!
-    if (rt->moe_comp_recorded[gpu_slot]) {
-        cudaStreamWaitEvent(dma_st, rt->moe_comp_done[gpu_slot], 0);
-    }
-
-    uint8_t* pin_half[2] = {
-        rt->h_cold_pin[gpu_slot],
-        rt->h_cold_pin[gpu_slot] + (rt->cold_pin_bytes >> 1)
-    };
-    const size_t g_al = (gate_eb + 255ULL) & ~255ULL;
-    const size_t u_al = (up_eb   + 255ULL) & ~255ULL;
-
-    for (int j = 0; j < count; ++j) {
-        int slot = j & 1;
-        int eid  = eids[j];
-        if (j >= 2) {
-            cudaEventSynchronize(rt->dma_done[gpu_slot][slot]);
-        }
-        uint8_t* p_gate = pin_half[slot];
-        uint8_t* p_up   = p_gate + g_al;
-        uint8_t* p_down = p_up + u_al;
-        std::memcpy(p_gate, gate_raw + (size_t)eid * gate_eb, gate_eb);
-        std::memcpy(p_up,   up_raw   + (size_t)eid * up_eb,   up_eb);
-        std::memcpy(p_down, down_raw + (size_t)eid * down_eb, down_eb);
-
-        cudaMemcpyAsync((uint8_t*)d_pref_gate + (size_t)j * gate_eb, p_gate, gate_eb, cudaMemcpyHostToDevice, dma_st);
-        cudaMemcpyAsync((uint8_t*)d_pref_up   + (size_t)j * up_eb,   p_up,   up_eb,   cudaMemcpyHostToDevice, dma_st);
-        cudaMemcpyAsync((uint8_t*)d_pref_down + (size_t)j * down_eb, p_down, down_eb, cudaMemcpyHostToDevice, dma_st);
-        cudaEventRecord(rt->dma_done[gpu_slot][slot], dma_st);
-    }
-    cudaEventRecord(rt->pref_done[gpu_slot], dma_st);
-}
-
-extern "C" int qd_prefetch_cold_start(
-    QdRuntimeHandle* rt,
-    const QdPrefetchColdBuffers* bufs,
-    const uint8_t* gate_raw,
-    const uint8_t* up_raw,
-    const uint8_t* down_raw,
-    size_t gate_exp_bytes,
-    size_t up_exp_bytes,
-    size_t down_exp_bytes,
-    const int32_t* g0_eids, int g0_num,
-    const int32_t* g1_eids, int g1_num
-) {
-    if (!rt || !bufs) return -1;
-    // Defensive join if previous prefetch wasn't awaited
-    qd_prefetch_cold_wait(rt);
-
-    int c0 = (g0_num > bufs->max_slots_per_gpu) ? bufs->max_slots_per_gpu : g0_num;
-    if (c0 > 128) c0 = 128;
-    int c1 = (rt->num_gpus >= 2 && g1_num > 0)
-        ? ((g1_num > bufs->max_slots_per_gpu) ? bufs->max_slots_per_gpu : g1_num)
-        : 0;
-    if (c1 > 128) c1 = 128;
-
-    g_pref_state.counts[0] = c0;
-    g_pref_state.counts[1] = c1;
-    if (c0 > 0 && g0_eids && bufs->d_gate[0]) {
-        std::memcpy(g_pref_state.eids[0], g0_eids, (size_t)c0 * sizeof(int32_t));
-        g_pref_state.active[0] = true;
-        g_pref_state.th[0] = std::thread(
-            run_prefetch_cold_on_gpu, rt, 0,
-            bufs->d_gate[0], bufs->d_up[0], bufs->d_down[0],
-            gate_raw, up_raw, down_raw, gate_exp_bytes, up_exp_bytes, down_exp_bytes,
-            g_pref_state.eids[0], c0
-        );
-    }
-    if (c1 > 0 && g1_eids && bufs->d_gate[1]) {
-        std::memcpy(g_pref_state.eids[1], g1_eids, (size_t)c1 * sizeof(int32_t));
-        g_pref_state.active[1] = true;
-        g_pref_state.th[1] = std::thread(
-            run_prefetch_cold_on_gpu, rt, 1,
-            bufs->d_gate[1], bufs->d_up[1], bufs->d_down[1],
-            gate_raw, up_raw, down_raw, gate_exp_bytes, up_exp_bytes, down_exp_bytes,
-            g_pref_state.eids[1], c1
-        );
-    }
-    return 0;
-}
-
 extern "C" int qd_prefetch_cold_wait(QdRuntimeHandle* rt) {
     if (!rt) return -1;
     for (int g = 0; g < 2; ++g) {
@@ -705,16 +607,6 @@ extern "C" int qd_prefetch_cold_wait(QdRuntimeHandle* rt) {
             // Also sync final pin_half DMA if overflow cold path might touch h_cold_pin immediately
             cudaEventSynchronize(rt->pref_done[g]);
         }
-    }
-    return 0;
-}
-
-extern "C" int qd_mark_moe_done(QdRuntimeHandle* rt) {
-    if (!rt) return -1;
-    for (int g = 0; g < rt->num_gpus && g < 2; ++g) {
-        cudaSetDevice(rt->gpu_ids[g]);
-        cudaEventRecord(rt->moe_comp_done[g], rt->compute_streams[g]);
-        rt->moe_comp_recorded[g] = 1;
     }
     return 0;
 }

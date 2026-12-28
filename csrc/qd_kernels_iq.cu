@@ -7948,56 +7948,6 @@ qd_q8_0_soa_to_q4_0_soa_kernel(
     if (lane == 0) dst_d[b] = __half_as_ushort(__float2half(d));
 }
 
-// Quantize BF16 [N, K] matrix -> Q4_0_SOA (qs[N*(K/2)] + fp16 scales[N*(K/32)]) on GPU at load time!
-// Matches qd_gemv_q4_0_soa_dp4a_il2_kernel exact nibble layout: lo=0..15, hi=16..31, u = clamp(round(v/d)+8, 0..15).
-__global__ void __launch_bounds__(256)
-qd_bf16_to_q4_0_soa_kernel(
-    const uint16_t* __restrict__ src_bf16,
-    uint8_t* __restrict__ dst_qs,
-    uint16_t* __restrict__ dst_d,
-    size_t total_blocks
-) {
-    size_t b = ((size_t)blockIdx.x << 3) + (threadIdx.x >> 5);
-    int lane = threadIdx.x & 31;
-    if (b >= total_blocks) return;
-    float v = qd_bf16_to_f32(__ldg(&src_bf16[(b << 5) + lane]));
-    float amax = qd_warp_max(fabsf(v));
-    amax = __shfl_sync(0xFFFFFFFFu, amax, 0);
-    float d = amax * (1.0f / 7.5f);
-    float inv_d = (amax > 0.0f) ? (7.5f / amax) : 0.0f;
-    int q = __float2int_rn(v * inv_d) + 8;
-    if (q < 0) q = 0;
-    if (q > 15) q = 15;
-    int hi = __shfl_down_sync(0xFFFFFFFFu, q, 16);
-    if (lane < 16) {
-        dst_qs[(b << 4) + lane] = (uint8_t)((q & 0xF) | ((hi & 0xF) << 4));
-    }
-    if (lane == 0) dst_d[b] = __half_as_ushort(__float2half(d));
-}
-
-// Quantize F32 [N, K] matrix -> Q8_0_SOA (qs[N*K] + fp16 scales[N*(K/32)]) on GPU at load time!
-__global__ void __launch_bounds__(256)
-qd_f32_to_q8_0_soa_kernel(
-    const float* __restrict__ src_f32,
-    int8_t* __restrict__ dst_qs,
-    uint16_t* __restrict__ dst_d,
-    size_t total_blocks
-) {
-    size_t b = ((size_t)blockIdx.x << 3) + (threadIdx.x >> 5);
-    int lane = threadIdx.x & 31;
-    if (b >= total_blocks) return;
-    float v = __ldg(&src_f32[(b << 5) + lane]);
-    float amax = qd_warp_max(fabsf(v));
-    amax = __shfl_sync(0xFFFFFFFFu, amax, 0);
-    float d = amax * (1.0f / 127.0f);
-    float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    int q = __float2int_rn(v * inv_d);
-    if (q > 127) q = 127;
-    if (q < -127) q = -127;
-    dst_qs[(b << 5) + lane] = (int8_t)q;
-    if (lane == 0) dst_d[b] = __half_as_ushort(__float2half(d));
-}
-
 // Quantize BF16 [N, K] matrix -> Q8_0_SOA (qs[N*K] + fp16 scales[N*(K/32)]) on GPU at load time!
 __global__ void __launch_bounds__(256)
 qd_bf16_to_q8_0_soa_kernel(
@@ -9341,23 +9291,6 @@ int qd_q8_0_soa_to_q4_0_soa(
     return (int)cudaGetLastError();
 }
 
-int qd_bf16_to_q4_0_soa(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const void* src_bf16_gpu, void* dst_q4_0_soa_gpu,
-    int N, int K
-) {
-    if (!rt || !src_bf16_gpu || !dst_q4_0_soa_gpu || N <= 0 || K <= 0 || (K & 31) != 0) return -1;
-    cudaSetDevice(rt->gpu_ids[gpu_slot]);
-    size_t elems = (size_t)N * (size_t)K;
-    size_t nb = elems >> 5;
-    uint8_t*  dst_qs = (uint8_t*)dst_q4_0_soa_gpu;
-    uint16_t* dst_d  = (uint16_t*)(dst_qs + (elems >> 1));
-    qd_bf16_to_q4_0_soa_kernel<<<(unsigned)((nb + 7) >> 3), 256, 0, rt->compute_streams[gpu_slot]>>>(
-        (const uint16_t*)src_bf16_gpu, dst_qs, dst_d, nb
-    );
-    return (int)cudaGetLastError();
-}
-
 int qd_bf16_to_q8_0_soa(
     QdRuntimeHandle* rt, int gpu_slot,
     const void* src_bf16_gpu, void* dst_soa_gpu,
@@ -9371,23 +9304,6 @@ int qd_bf16_to_q8_0_soa(
     uint16_t* dst_d = (uint16_t*)(dst_qs + elems);
     qd_bf16_to_q8_0_soa_kernel<<<(unsigned)((nb + 7) >> 3), 256, 0, rt->compute_streams[gpu_slot]>>>(
         (const uint16_t*)src_bf16_gpu, dst_qs, dst_d, nb
-    );
-    return (int)cudaGetLastError();
-}
-
-int qd_f32_to_q8_0_soa(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const float* src_f32_gpu, void* dst_soa_gpu,
-    int N, int K
-) {
-    if (!rt || !src_f32_gpu || !dst_soa_gpu || N <= 0 || K <= 0 || (K & 31) != 0) return -1;
-    cudaSetDevice(rt->gpu_ids[gpu_slot]);
-    size_t elems = (size_t)N * (size_t)K;
-    size_t nb = elems >> 5;
-    int8_t* dst_qs = (int8_t*)dst_soa_gpu;
-    uint16_t* dst_d = (uint16_t*)(dst_qs + elems);
-    qd_f32_to_q8_0_soa_kernel<<<(unsigned)((nb + 7) >> 3), 256, 0, rt->compute_streams[gpu_slot]>>>(
-        src_f32_gpu, dst_qs, dst_d, nb
     );
     return (int)cudaGetLastError();
 }

@@ -33,7 +33,7 @@ NVCC_FLAGS=(
     -Icsrc
 )
 
-for src in csrc/qd_kernels_quant.cu csrc/qd_kernels_iq.cu csrc/qd_kernels_cert_head.cu csrc/qd_kernels_prefill_hmma.cu csrc/qd_kernels_qwen4exp.cu csrc/qd_kernels_hy41.cu csrc/qd_kernels_vision.cu csrc/qd_kernels_tp2.cu csrc/qd_runtime.cu; do
+for src in csrc/qd_kernels_quant.cu csrc/qd_kernels_iq.cu csrc/qd_kernels_prefill_hmma.cu csrc/qd_kernels_qwen4exp.cu csrc/qd_kernels_hy41.cu csrc/qd_kernels_vision.cu csrc/qd_kernels_tp2.cu csrc/qd_runtime.cu; do
     base="$(basename "$src" .cu)"
     echo "  -> $src"
     "$NVCC" "${NVCC_FLAGS[@]}" -c "$src" -o "target/cuda_obj/${base}.o"

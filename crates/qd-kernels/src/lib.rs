@@ -1,7 +1,9 @@
 //! Safe Pure-Rust FFI Wrapper over QiangDong v1.0.0 Native Volta (`sm_70`) CUDA Runtime & Kernels.
 
 use qd_core::{QdError, Result, TensorDType};
-use std::ffi::{c_char, c_int, c_void, CStr};
+use std::ffi::{c_char, c_int, c_void};
+#[cfg(feature = "cuda_linked")]
+use std::ffi::CStr;
 
 #[repr(C)]
 #[derive(Debug, Clone)]
@@ -235,7 +237,6 @@ extern "C" {
     fn qd_memset_gpu(rt: *mut QdRuntimeHandle, gpu_slot: c_int, dst_gpu: *mut c_void, value: c_int, bytes: usize) -> c_int;
     fn qd_linear_forward(rt: *mut QdRuntimeHandle, gpu_slot: c_int, weight_gpu: *const c_void, weight_dtype: c_int, x_gpu: *const f32, y_gpu: *mut f32, m: c_int, n: c_int, k: c_int, add_to_y: c_int) -> c_int;
     fn qd_linear_forward_ex(rt: *mut QdRuntimeHandle, gpu_slot: c_int, weight_gpu: *const c_void, weight_dtype: c_int, x_gpu: *const f32, y_gpu: *mut f32, m: c_int, n: c_int, k: c_int, scale: f32, add_to_y: c_int, reuse_x_fp16: c_int) -> c_int;
-    fn qd_linear_forward_scaled(rt: *mut QdRuntimeHandle, gpu_slot: c_int, weight_gpu: *const c_void, weight_dtype: c_int, x_gpu: *const f32, y_gpu: *mut f32, m: c_int, n: c_int, k: c_int, scale: f32, add_to_y: c_int) -> c_int;
     fn qd_per_stream_rmsnorm_f32(rt: *mut QdRuntimeHandle, gpu_slot: c_int, x: *const f32, w: *const f32, out: *mut f32, m: c_int, hc: c_int, h: c_int, eps: f32) -> c_int;
     fn qd_gr_norm_inject_f32(rt: *mut QdRuntimeHandle, gpu_slot: c_int, h4: *const f32, w_norm: *const f32, w_inject: *const f32, xn_out: *mut f32, inj_out: *mut f32, m: c_int, hc: c_int, h: c_int, eps: f32, write_x_fp16: c_int) -> c_int;
     fn qd_gr_inject_and_next_norm_f32(rt: *mut QdRuntimeHandle, gpu_slot: c_int, h4: *mut f32, sub_out: *const f32, prev_inj: *const f32, next_w_norm: *const f32, next_w_inj: *const f32, xn_out: *mut f32, next_inj_out: *mut f32, m: c_int, hc: c_int, h: c_int, eps: f32, write_x_fp16: c_int) -> c_int;
@@ -264,9 +265,6 @@ extern "C" {
     fn qd_scatter_add_weighted_f32(rt: *mut QdRuntimeHandle, gpu_slot: c_int, src: *const f32, indices: *const i32, weights: *const f32, dst: *mut f32, count: c_int, d: c_int) -> c_int;
     fn qd_silu_mul_f32(rt: *mut QdRuntimeHandle, gpu_slot: c_int, gate: *const f32, up: *const f32, out: *mut f32, n: c_int) -> c_int;
     fn qd_control_vector_steer(rt: *mut QdRuntimeHandle, gpu_slot: c_int, hidden: *mut f32, dir_vec: *const f32, alpha: f32, m: c_int, h: c_int) -> c_int;
-    fn qd_mirror_gpu0_to_gpu1_f32(rt: *mut QdRuntimeHandle, src_gpu0: *const f32, dst_gpu1: *mut f32, x_host_out: *mut f32, count: c_int) -> c_int;
-    fn qd_mirror_gpu0_to_gpu1_async_start(rt: *mut QdRuntimeHandle, src_gpu0: *const f32, dst_gpu1: *mut f32, count: c_int) -> c_int;
-    fn qd_mirror_gpu0_to_gpu1_async_wait(rt: *mut QdRuntimeHandle) -> c_int;
     fn qd_reduce_gpu1_into_gpu0_f32(rt: *mut QdRuntimeHandle, accum_gpu0: *mut f32, accum_gpu1: *const f32, cpu_cold_host: *const f32, count: c_int) -> c_int;
     fn qd_cpu_moe_cold_f32(
         x_host: *const f32, out_host: *mut f32,
@@ -341,33 +339,17 @@ extern "C" {
     fn qd_argmax_batch_readback(
         rt: *mut QdRuntimeHandle, gpu_slot: c_int, m: c_int, out_idxs_host: *mut u32,
     ) -> c_int;
-    fn qd_argmax_val_batch_readback(
-        rt: *mut QdRuntimeHandle, gpu_slot: c_int, m: c_int,
-        out_idxs_host: *mut u32, out_vals_host: *mut f32,
-    ) -> c_int;
-    fn qd_prefetch_cold_start(
-        rt: *mut QdRuntimeHandle, bufs: *const QdPrefetchColdBuffers,
-        gate_raw: *const u8, up_raw: *const u8, down_raw: *const u8,
-        gate_exp_bytes: usize, up_exp_bytes: usize, down_exp_bytes: usize,
-        g0_eids: *const i32, g0_num: c_int, g1_eids: *const i32, g1_num: c_int,
-    ) -> c_int;
-    fn qd_prefetch_cold_wait(rt: *mut QdRuntimeHandle) -> c_int;
-    fn qd_mark_moe_done(rt: *mut QdRuntimeHandle) -> c_int;
     fn qd_self_bench(rt: *mut QdRuntimeHandle, h0: *mut f64, h1: *mut f64, tf0: *mut f64, tp2_us: *mut f64) -> c_int;
     fn qd_q8_kv_append_batch(rt: *mut QdRuntimeHandle, gpu_slot: c_int, k_in: *const f32, v_in: *const f32, k_caches: QdSlotPtrs8, v_caches: QdSlotPtrs8, positions: QdSlotLens8, b: c_int, n_kv_heads: c_int, head_dim: c_int) -> c_int;
     fn qd_qsa_batch_decode_attn(rt: *mut QdRuntimeHandle, gpu_slot: c_int, q: *const f32, k_caches: QdSlotPtrs8, v_caches: QdSlotPtrs8, seq_lens: QdSlotLens8, out: *mut f32, b: c_int, n_heads: c_int, n_kv_heads: c_int, head_dim: c_int) -> c_int;
     fn qd_gdn_conv1d_silu_batch(rt: *mut QdRuntimeHandle, gpu_slot: c_int, qkv_in: *const f32, conv_w: *const f32, conv_states: QdSlotPtrs8, qkv_out: *mut f32, b: c_int, c: c_int) -> c_int;
     fn qd_gdn_recurrent_step_batch(rt: *mut QdRuntimeHandle, gpu_slot: c_int, qkv: *const f32, alpha_raw: *const f32, beta_raw: *const f32, gate_in: *const f32, ssm_a: *const f32, ssm_dt_bias: *const f32, ssm_norm_w: *const f32, ssm_states: QdSlotPtrs8, out: *mut f32, b: c_int, num_heads: c_int, head_dim: c_int, qk_groups: c_int, eps: f32) -> c_int;
-    fn qd_gdn_conv1d_silu_snap(rt: *mut QdRuntimeHandle, gpu_slot: c_int, qkv_in: *const f32, conv_w: *const f32, conv_state: *mut f32, conv_snaps: QdSlotPtrs8, qkv_out: *mut f32, m: c_int, c: c_int) -> c_int;
-    fn qd_gdn_recurrent_step_snap(rt: *mut QdRuntimeHandle, gpu_slot: c_int, qkv: *const f32, alpha_raw: *const f32, beta_raw: *const f32, gate_in: *const f32, ssm_a: *const f32, ssm_dt_bias: *const f32, ssm_norm_w: *const f32, ssm_state: *mut f32, ssm_snaps: QdSlotPtrs8, out: *mut f32, m: c_int, num_heads: c_int, head_dim: c_int, qk_groups: c_int, eps: f32) -> c_int;
     fn qd_q8_kv_append_batch_spec(rt: *mut QdRuntimeHandle, gpu_slot: c_int, k_in: *const f32, v_in: *const f32, k_caches: QdSlotPtrs8, v_caches: QdSlotPtrs8, start_positions: QdSlotLens8, b: c_int, s: c_int, n_kv_heads: c_int, head_dim: c_int) -> c_int;
     fn qd_qsa_batch_spec_attn(rt: *mut QdRuntimeHandle, gpu_slot: c_int, q: *const f32, k_caches: QdSlotPtrs8, v_caches: QdSlotPtrs8, start_positions: QdSlotLens8, out: *mut f32, b: c_int, s: c_int, n_heads: c_int, n_kv_heads: c_int, head_dim: c_int) -> c_int;
     fn qd_gdn_conv1d_silu_batch_spec(rt: *mut QdRuntimeHandle, gpu_slot: c_int, qkv_in: *const f32, conv_w: *const f32, conv_states: QdSlotPtrs8, conv_snaps: QdSlotPtrs16, qkv_out: *mut f32, b: c_int, s: c_int, c: c_int) -> c_int;
     fn qd_gdn_recurrent_step_batch_spec(rt: *mut QdRuntimeHandle, gpu_slot: c_int, qkv: *const f32, alpha_raw: *const f32, beta_raw: *const f32, gate_in: *const f32, ssm_a: *const f32, ssm_dt_bias: *const f32, ssm_norm_w: *const f32, ssm_states: QdSlotPtrs8, ssm_snaps: QdSlotPtrs16, out: *mut f32, b: c_int, s: c_int, num_heads: c_int, head_dim: c_int, qk_groups: c_int, eps: f32) -> c_int;
     fn qd_gr_up_gated_mean_mt_q8_soa(rt: *mut QdRuntimeHandle, gpu_slot: c_int, w_up_q8_soa: *const c_void, gr_lo_in: *const f32, xn: *const f32, hidden_out: *mut f32, m: c_int, hc: c_int, h: c_int, k: c_int) -> c_int;
     fn qd_gr_inject_norm_q8_mt(rt: *mut QdRuntimeHandle, gpu_slot: c_int, h4: *mut f32, sub_out: *const f32, prev_inj: *const f32, w_norm: *const f32, xn_out: *mut f32, m: c_int, hc: c_int, h: c_int, eps: f32, write_q8: c_int) -> c_int;
-    fn qd_mirror_small_start(rt: *mut QdRuntimeHandle, src_gpu0: *const f32, count: c_int) -> c_int;
-    fn qd_mirror_small_finish(rt: *mut QdRuntimeHandle, dst_gpu1: *mut f32, x_host_out: *mut f32, count: c_int) -> c_int;
     fn qd_relay_hidden_and_topk_start(rt: *mut QdRuntimeHandle, hidden_g0: *const f32, hidden_count: c_int, ids_g0: *const i32, w_g0: *const f32, topk_count: c_int, hidden_already_started: c_int) -> c_int;
     fn qd_relay_hidden_and_topk_finish(rt: *mut QdRuntimeHandle, hidden_g1: *mut f32, hidden_count: c_int, ids_g1: *mut i32, w_g1: *mut f32, topk_count: c_int) -> c_int;
     fn qd_stage_handoff_gpu0_to_gpu1_f32(rt: *mut QdRuntimeHandle, src_gpu0: *const f32, dst_gpu1: *mut f32, count: c_int) -> c_int;
@@ -381,7 +363,6 @@ extern "C" {
     fn qd_moe_hot_grouped(rt: *mut QdRuntimeHandle, gpu_slot: c_int, plan_host: *const QdGroupedMoEPlan, gate_dtype: c_int, down_dtype: c_int, x_gpu: *const f32, act_gpu: *mut f32, accum_gpu: *mut f32, h: c_int, ffn: c_int) -> c_int;
     fn qd_moe_hot_grouped_from_topk(rt: *mut QdRuntimeHandle, gpu_slot: c_int, topk_ids_gpu: *const i32, topk_w_gpu: *const f32, exp_gate_ptrs_gpu: *const *const c_void, exp_up_ptrs_gpu: *const *const c_void, exp_down_ptrs_gpu: *const *const c_void, exp_gpu_slot_gpu: *const u8, target_gpu: c_int, gate_dtype: c_int, down_dtype: c_int, x_gpu: *const f32, act_gpu: *mut f32, accum_gpu: *mut f32, m: c_int, e: c_int, k_used: c_int, h: c_int, ffn: c_int) -> c_int;
     fn qd_moe_prefill_hmma_from_topk(rt: *mut QdRuntimeHandle, gpu_slot: c_int, topk_ids_gpu: *const i32, topk_w_gpu: *const f32, exp_gate_ptrs_gpu: *const *const c_void, exp_up_ptrs_gpu: *const *const c_void, exp_down_ptrs_gpu: *const *const c_void, exp_gpu_slot_gpu: *const u8, target_gpu: c_int, gate_dtype: c_int, down_dtype: c_int, x_gpu: *const f32, accum_gpu: *mut f32, m: c_int, e: c_int, k_used: c_int, h: c_int, ffn: c_int) -> c_int;
-    fn qd_mirror_topk_g0_to_g1(rt: *mut QdRuntimeHandle, ids_g0: *const i32, w_g0: *const f32, ids_g1: *mut i32, w_g1: *mut f32, topk_count: c_int) -> c_int;
     fn qd_gather_raw_rows(rt: *mut QdRuntimeHandle, gpu_slot: c_int, src: *const c_void, row_ids_gpu: *const u32, dst: *mut c_void, num_rows: c_int, row_bytes: usize) -> c_int;
     fn qd_bf16_to_q8_0_soa(rt: *mut QdRuntimeHandle, gpu_slot: c_int, src_bf16_gpu: *const c_void, dst_soa_gpu: *mut c_void, n: c_int, k: c_int) -> c_int;
     fn qd_mtp_add_streams_broadcast(rt: *mut QdRuntimeHandle, gpu_slot: c_int, h2: *const f32, e2: *const f32, r_out: *mut f32, t: c_int, hc: c_int, h: c_int) -> c_int;
@@ -396,7 +377,6 @@ extern "C" {
     fn qd_argmax_top2_prob_batch_launch(rt: *mut QdRuntimeHandle, gpu_slot: c_int, logits_gpu: *const f32, b: c_int, v: c_int) -> c_int;
     fn qd_argmax_top2_prob_batch_readback(rt: *mut QdRuntimeHandle, gpu_slot: c_int, b: c_int, out_idx1: *mut u32, out_prob1: *mut f32, out_idx2: *mut u32, out_prob2: *mut f32) -> c_int;
     fn qd_gdn_conv1d_silu_tree(rt: *mut QdRuntimeHandle, gpu_slot: c_int, qkv_in: *const f32, conv_w: *const f32, conv_state: *mut f32, conv_snaps: QdSlotPtrs16, d_meta: *const QdTreeMeta, qkv_out: *mut f32, m: c_int, c: c_int) -> c_int;
-    fn qd_gdn_recurrent_step_tree(rt: *mut QdRuntimeHandle, gpu_slot: c_int, qkv: *const f32, alpha_raw: *const f32, beta_raw: *const f32, gate_in: *const f32, ssm_a: *const f32, ssm_dt_bias: *const f32, ssm_norm_w: *const f32, ssm_state: *mut f32, ssm_snaps: QdSlotPtrs16, d_meta: *const QdTreeMeta, out: *mut f32, m: c_int, num_heads: c_int, head_dim: c_int, qk_groups: c_int, eps: f32) -> c_int;
     fn qd_qsa_tree_attn(rt: *mut QdRuntimeHandle, gpu_slot: c_int, q: *const f32, k_cache_q8: *const c_void, v_cache_q8: *const c_void, d_meta: *const QdTreeMeta, out: *mut f32, m_q: c_int, tree_base: c_int, tree_len: c_int, n_heads: c_int, n_kv_heads: c_int, head_dim: c_int) -> c_int;
     fn qd_q8_kv_compact_rows(rt: *mut QdRuntimeHandle, gpu_slot: c_int, k_cache_q8: *mut c_void, v_cache_q8: *mut c_void, start_pos: c_int, src_offsets: QdSlotLens16, count: c_int, n_kv_heads: c_int, head_dim: c_int) -> c_int;
     fn qd_q8_kv_append_batch_graph(rt: *mut QdRuntimeHandle, gpu_slot: c_int, k_in: *const f32, v_in: *const f32, d_k_table: *const *mut c_void, d_v_table: *const *mut c_void, d_meta: *const QdBatchStepMeta, b: c_int, s: c_int, n_kv_heads: c_int, head_dim: c_int) -> c_int;
@@ -413,7 +393,6 @@ extern "C" {
     fn qd_shexp_mt_gate_up_silu_iq4_xs(rt: *mut QdRuntimeHandle, gpu_slot: c_int, w_gate: *const c_void, w_up: *const c_void, x_gpu: *const f32, act_out: *mut f32, m: c_int, h: c_int, ffn: c_int) -> c_int;
     fn qd_argmax_top2_lse_batch_launch(rt: *mut QdRuntimeHandle, gpu_slot: c_int, logits_gpu: *const f32, b: c_int, v: c_int) -> c_int;
     fn qd_argmax_top2_lse_batch_readback(rt: *mut QdRuntimeHandle, gpu_slot: c_int, b: c_int, out_idx1: *mut u32, out_val1: *mut f32, out_idx2: *mut u32, out_val2: *mut f32, out_sume: *mut f32) -> c_int;
-    fn qd_bf16_to_q4_0_soa(rt: *mut QdRuntimeHandle, gpu_slot: c_int, src_bf16_gpu: *const c_void, dst_q4_0_soa_gpu: *mut c_void, n: c_int, k: c_int) -> c_int;
     fn qd_q8_0_soa_to_q4_0_soa(rt: *mut QdRuntimeHandle, gpu_slot: c_int, src_q8_0_soa_gpu: *const c_void, dst_q4_0_soa_gpu: *mut c_void, n: c_int, k: c_int) -> c_int;
     fn qd_gdn_recurrent_step_tree_f16s(rt: *mut QdRuntimeHandle, gpu_slot: c_int, qkv: *const f32, alpha_raw: *const f32, beta_raw: *const f32, gate_in: *const f32, ssm_a: *const f32, ssm_dt_bias: *const f32, ssm_norm_w: *const f32, ssm_state: *mut f32, ssm_snaps_f16: QdSlotPtrs16, d_meta: *const QdTreeMeta, out: *mut f32, m: c_int, num_heads: c_int, head_dim: c_int, qk_groups: c_int, eps: f32) -> c_int;
     fn qd_unpack_f16_to_f32_bulk(rt: *mut QdRuntimeHandle, gpu_slot: c_int, src_f16: *const c_void, dst_f32: *mut f32, count: usize) -> c_int;
@@ -423,9 +402,6 @@ extern "C" {
     fn qd_qsa_tree_attn_dmeta(rt: *mut QdRuntimeHandle, gpu_slot: c_int, q: *const f32, k_cache_q8: *const c_void, v_cache_q8: *const c_void, d_meta: *const QdTreeMeta, out: *mut f32, m_q: c_int, n_heads: c_int, n_kv_heads: c_int, head_dim: c_int, split_k: c_int) -> c_int;
     fn qd_moe_init_carveouts(rt: *mut QdRuntimeHandle, gpu_slot: c_int) -> c_int;
     fn qd_linear_q4_0_soa_strided(rt: *mut QdRuntimeHandle, gpu_slot: c_int, weight_gpu: *const c_void, total_rows: c_int, active_rows: c_int, k: c_int, x_gpu: *const f32, y_gpu: *mut f32, m: c_int) -> c_int;
-    fn qd_build_cert_q4_from_q6k_soa(rt: *mut QdRuntimeHandle, gpu_slot: c_int, src_q6k_soa_gpu: *const c_void, dst_q4_0_soa_gpu: *mut c_void, dst_r_norm_gpu: *mut f32, v: c_int, k: c_int) -> c_int;
-    fn qd_cert_lmhead_argmax_q4_q6k_soa(rt: *mut QdRuntimeHandle, gpu_slot: c_int, w_q4_soa_gpu: *const c_void, row_r_norm_gpu: *const f32, w_q6k_soa_gpu: *const c_void, x_gpu: *const f32, m: c_int, v: c_int, k: c_int) -> c_int;
-    fn qd_cert_lmhead_read_surv_counts(rt: *mut QdRuntimeHandle, gpu_slot: c_int, m: c_int, out_counts_host: *mut i32) -> c_int;
     // v13.0 Hy4.1-flash + DFly2.1 native Volta (sm_70) FFI
     fn qd_hy41_linear_forward(rt: *mut QdRuntimeHandle, gpu_slot: c_int, weight_gpu: *const c_void, weight_dtype: c_int, x_gpu: *const f32, y_gpu: *mut f32, m: c_int, n: c_int, k: c_int, scale: f32, add_to_y: c_int, reuse_x_fp16: c_int) -> c_int;
     fn qd_hy41_rmsnorm_f32(rt: *mut QdRuntimeHandle, gpu_slot: c_int, x: *const f32, w: *const f32, out: *mut f32, m: c_int, d: c_int, eps: f32) -> c_int;
@@ -483,7 +459,6 @@ extern "C" {
     fn qd_hy41_host_kv_gather_pack(rt: *mut QdRuntimeHandle, host_kv_q8: *const c_void, host_stage_q8: *mut c_void, gpu0_stage_q8: *mut c_void, gpu1_stage_q8: *mut c_void, h_sel_in: *const i32, sel_out_g0: *mut i32, sel_out_g1: *mut i32, m: c_int, top_k: c_int, max_staged_rows: c_int, out_n_unique: *mut c_int) -> c_int;
     fn qd_hy41_mask_tool_logits_f32(rt: *mut QdRuntimeHandle, gpu_slot: c_int, logits: *mut f32, n_rows: c_int, vocab_size: c_int) -> c_int;
     fn qd_shexp_mt_gate_up_silu_iq4xs_q4k(rt: *mut QdRuntimeHandle, gpu_slot: c_int, w_gate_iq4xs: *const c_void, w_up_q4k: *const c_void, x_gpu: *const f32, act_out: *mut f32, m: c_int, h: c_int, ffn: c_int) -> c_int;
-    fn qd_f32_to_q8_0_soa(rt: *mut QdRuntimeHandle, gpu_slot: c_int, src_f32_gpu: *const f32, dst_soa_gpu: *mut c_void, n: c_int, k: c_int) -> c_int;
     fn qd_sample_batch_gumbel_launch(rt: *mut QdRuntimeHandle, gpu_slot: c_int, logits_gpu: *const f32, d_sample_meta: *const QdSampleMeta, m: c_int, v: c_int) -> c_int;
     fn qd_sample_batch_gumbel_readback(rt: *mut QdRuntimeHandle, gpu_slot: c_int, m: c_int, out_idxs_host: *mut u32) -> c_int;
     fn qd_gr_inject_norm_q8_inj_mt(rt: *mut QdRuntimeHandle, gpu_slot: c_int, h4: *mut f32, sub_out: *const f32, prev_inj: *const f32, w_norm: *const f32, next_w_inj: *const f32, xn_out: *mut f32, next_inj_part_out: *mut f32, m: c_int, hc: c_int, h: c_int, eps: f32, write_q8: c_int, prev_inj_is_part: c_int) -> c_int;
@@ -533,6 +508,7 @@ pub fn probe_devices() -> Result<Vec<DeviceInfo>> {
 }
 
 pub struct CudaRuntime {
+    #[cfg_attr(not(feature = "cuda_linked"), allow(dead_code))]
     handle: *mut QdRuntimeHandle,
     pub gpu_ids: Vec<i32>,
 }
@@ -739,44 +715,6 @@ impl CudaRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn prefetch_cold_start(
-        &self,
-        bufs: &QdPrefetchColdBuffers,
-        gate_raw: &[u8], up_raw: &[u8], down_raw: &[u8],
-        gate_eb: usize, up_eb: usize, down_eb: usize,
-        g0_eids: &[i32], g1_eids: &[i32],
-    ) -> Result<()> {
-        #[cfg(feature = "cuda_linked")]
-        {
-            ck(unsafe {
-                qd_prefetch_cold_start(
-                    self.handle, bufs as *const QdPrefetchColdBuffers,
-                    gate_raw.as_ptr(), up_raw.as_ptr(), down_raw.as_ptr(),
-                    gate_eb, up_eb, down_eb,
-                    g0_eids.as_ptr(), g0_eids.len() as c_int,
-                    g1_eids.as_ptr(), g1_eids.len() as c_int,
-                )
-            }, "qd_prefetch_cold_start")
-        }
-        #[cfg(not(feature = "cuda_linked"))]
-        { let _ = (bufs, gate_raw, up_raw, down_raw, gate_eb, up_eb, down_eb, g0_eids, g1_eids); Err(QdError::Cuda(-1, "No CUDA".into())) }
-    }
-
-    pub fn prefetch_cold_wait(&self) -> Result<()> {
-        #[cfg(feature = "cuda_linked")]
-        { ck(unsafe { qd_prefetch_cold_wait(self.handle) }, "qd_prefetch_cold_wait") }
-        #[cfg(not(feature = "cuda_linked"))]
-        { Ok(()) }
-    }
-
-    pub fn mark_moe_done(&self) -> Result<()> {
-        #[cfg(feature = "cuda_linked")]
-        { ck(unsafe { qd_mark_moe_done(self.handle) }, "qd_mark_moe_done") }
-        #[cfg(not(feature = "cuda_linked"))]
-        { Ok(()) }
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn linear_forward(&self, gpu_slot: usize, w: *const c_void, dt: TensorDType, x: *const f32, y: *mut f32, m: usize, n: usize, k: usize, add: bool) -> Result<()> {
         
 #[cfg(feature = "cuda_linked")]
@@ -792,15 +730,6 @@ impl CudaRuntime {
         { ck(unsafe { qd_linear_forward_ex(self.handle, gpu_slot as c_int, w, dt as c_int, x, y, m as c_int, n as c_int, k as c_int, scale, if add { 1 } else { 0 }, if reuse_x { 1 } else { 0 }) }, "qd_linear_forward_ex") }
         #[cfg(not(feature = "cuda_linked"))]
         { let _ = (gpu_slot, w, dt, x, y, m, n, k, scale, add, reuse_x); Err(QdError::Cuda(-1, "No CUDA".into())) }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn linear_forward_scaled(&self, gpu_slot: usize, w: *const c_void, dt: TensorDType, x: *const f32, y: *mut f32, m: usize, n: usize, k: usize, scale: f32, add: bool) -> Result<()> {
-        
-#[cfg(feature = "cuda_linked")]
-        { ck(unsafe { qd_linear_forward_scaled(self.handle, gpu_slot as c_int, w, dt as c_int, x, y, m as c_int, n as c_int, k as c_int, scale, if add { 1 } else { 0 }) }, "qd_linear_forward_scaled") }
-        #[cfg(not(feature = "cuda_linked"))]
-        { let _ = (gpu_slot, w, dt, x, y, m, n, k, scale, add); Err(QdError::Cuda(-1, "No CUDA".into())) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1036,31 +965,6 @@ impl CudaRuntime {
         { let _ = (gpu_slot, hidden, dir_vec, alpha, m, h); Err(QdError::Cuda(-1, "No CUDA".into())) }
     }
 
-    pub fn mirror_gpu0_to_gpu1_f32(&self, src_gpu0: *const f32, dst_gpu1: *mut f32, x_host_out: Option<&mut [f32]>, count: usize) -> Result<()> {
-        
-#[cfg(feature = "cuda_linked")]
-        {
-            let hp = x_host_out.map(|s| s.as_mut_ptr()).unwrap_or(std::ptr::null_mut());
-            ck(unsafe { qd_mirror_gpu0_to_gpu1_f32(self.handle, src_gpu0, dst_gpu1, hp, count as c_int) }, "qd_mirror_gpu0_to_gpu1_f32")
-        }
-        #[cfg(not(feature = "cuda_linked"))]
-        { let _ = (src_gpu0, dst_gpu1, x_host_out, count); Err(QdError::Cuda(-1, "No CUDA".into())) }
-    }
-
-    pub fn mirror_gpu0_to_gpu1_async_start(&self, src_gpu0: *const f32, dst_gpu1: *mut f32, count: usize) -> Result<()> {
-        #[cfg(feature = "cuda_linked")]
-        { ck(unsafe { qd_mirror_gpu0_to_gpu1_async_start(self.handle, src_gpu0, dst_gpu1, count as c_int) }, "qd_mirror_gpu0_to_gpu1_async_start") }
-        #[cfg(not(feature = "cuda_linked"))]
-        { let _ = (src_gpu0, dst_gpu1, count); Err(QdError::Cuda(-1, "No CUDA".into())) }
-    }
-
-    pub fn mirror_gpu0_to_gpu1_async_wait(&self) -> Result<()> {
-        #[cfg(feature = "cuda_linked")]
-        { ck(unsafe { qd_mirror_gpu0_to_gpu1_async_wait(self.handle) }, "qd_mirror_gpu0_to_gpu1_async_wait") }
-        #[cfg(not(feature = "cuda_linked"))]
-        { Ok(()) }
-    }
-
     pub fn reduce_gpu1_into_gpu0_f32(&self, accum_gpu0: *mut f32, accum_gpu1: *const f32, cpu_cold_host: Option<&[f32]>, count: usize) -> Result<()> {
         
 #[cfg(feature = "cuda_linked")]
@@ -1216,32 +1120,6 @@ impl CudaRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn gdn_conv1d_silu_snap(
-        &self, gpu_slot: usize,
-        qkv_in: *const f32, conv_w: *const f32, conv_state: *mut f32, conv_snaps: QdSlotPtrs8,
-        qkv_out: *mut f32, m: usize, c: usize,
-    ) -> Result<()> {
-        #[cfg(feature = "cuda_linked")]
-        { ck(unsafe { qd_gdn_conv1d_silu_snap(self.handle, gpu_slot as c_int, qkv_in, conv_w, conv_state, conv_snaps, qkv_out, m as c_int, c as c_int) }, "qd_gdn_conv1d_silu_snap") }
-        #[cfg(not(feature = "cuda_linked"))]
-        { let _ = (gpu_slot, qkv_in, conv_w, conv_state, conv_snaps, qkv_out, m, c); Err(QdError::Cuda(-1, "No CUDA".into())) }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn gdn_recurrent_step_snap(
-        &self, gpu_slot: usize,
-        qkv: *const f32, alpha_raw: *const f32, beta_raw: *const f32, gate_in: *const f32,
-        ssm_a: *const f32, ssm_dt_bias: *const f32, ssm_norm_w: *const f32,
-        ssm_state: *mut f32, ssm_snaps: QdSlotPtrs8, out: *mut f32,
-        m: usize, num_heads: usize, head_dim: usize, qk_groups: usize, eps: f32,
-    ) -> Result<()> {
-        #[cfg(feature = "cuda_linked")]
-        { ck(unsafe { qd_gdn_recurrent_step_snap(self.handle, gpu_slot as c_int, qkv, alpha_raw, beta_raw, gate_in, ssm_a, ssm_dt_bias, ssm_norm_w, ssm_state, ssm_snaps, out, m as c_int, num_heads as c_int, head_dim as c_int, qk_groups as c_int, eps) }, "qd_gdn_recurrent_step_snap") }
-        #[cfg(not(feature = "cuda_linked"))]
-        { let _ = (gpu_slot, qkv, alpha_raw, beta_raw, gate_in, ssm_a, ssm_dt_bias, ssm_norm_w, ssm_state, ssm_snaps, out, m, num_heads, head_dim, qk_groups, eps); Err(QdError::Cuda(-1, "No CUDA".into())) }
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn q8_kv_append_batch_spec(
         &self, gpu_slot: usize,
         k_in: *const f32, v_in: *const f32,
@@ -1316,23 +1194,6 @@ impl CudaRuntime {
         { ck(unsafe { qd_gr_inject_norm_q8_mt(self.handle, gpu_slot as c_int, h4, sub_out, prev_inj, w_norm, xn_out, m as c_int, hc as c_int, h as c_int, eps, if write_q8 { 1 } else { 0 }) }, "qd_gr_inject_norm_q8_mt") }
         #[cfg(not(feature = "cuda_linked"))]
         { let _ = (gpu_slot, h4, sub_out, prev_inj, w_norm, xn_out, m, hc, h, eps, write_q8); Err(QdError::Cuda(-1, "No CUDA".into())) }
-    }
-
-    pub fn mirror_small_start(&self, src_gpu0: *const f32, count: usize) -> Result<()> {
-        #[cfg(feature = "cuda_linked")]
-        { ck(unsafe { qd_mirror_small_start(self.handle, src_gpu0, count as c_int) }, "qd_mirror_small_start") }
-        #[cfg(not(feature = "cuda_linked"))]
-        { let _ = (src_gpu0, count); Err(QdError::Cuda(-1, "No CUDA".into())) }
-    }
-
-    pub fn mirror_small_finish(&self, dst_gpu1: *mut f32, x_host_out: Option<&mut [f32]>, count: usize) -> Result<()> {
-        #[cfg(feature = "cuda_linked")]
-        {
-            let xptr = x_host_out.map(|s| s.as_mut_ptr()).unwrap_or(std::ptr::null_mut());
-            ck(unsafe { qd_mirror_small_finish(self.handle, dst_gpu1, xptr, count as c_int) }, "qd_mirror_small_finish")
-        }
-        #[cfg(not(feature = "cuda_linked"))]
-        { let _ = (dst_gpu1, x_host_out, count); Err(QdError::Cuda(-1, "No CUDA".into())) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1526,13 +1387,6 @@ impl CudaRuntime {
         { ck(unsafe { qd_argmax_batch_readback(self.handle, gpu_slot as c_int, m as c_int, out_idxs.as_mut_ptr()) }, "qd_argmax_batch_readback") }
         #[cfg(not(feature = "cuda_linked"))]
         { let _ = (gpu_slot, m, out_idxs); Err(QdError::Cuda(-1, "No CUDA".into())) }
-    }
-
-    pub fn argmax_val_batch_readback(&self, gpu_slot: usize, m: usize, out_idxs: &mut [u32], out_vals: &mut [f32]) -> Result<()> {
-        #[cfg(feature = "cuda_linked")]
-        { ck(unsafe { qd_argmax_val_batch_readback(self.handle, gpu_slot as c_int, m as c_int, out_idxs.as_mut_ptr(), out_vals.as_mut_ptr()) }, "qd_argmax_val_batch_readback") }
-        #[cfg(not(feature = "cuda_linked"))]
-        { let _ = (gpu_slot, m, out_idxs, out_vals); Err(QdError::Cuda(-1, "No CUDA".into())) }
     }
 
     pub fn argmax_prob_batch_launch(&self, gpu_slot: usize, logits_gpu: *const f32, b: usize, v: usize) -> Result<()> {
@@ -1778,30 +1632,6 @@ impl CudaRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn gdn_recurrent_step_tree(
-        &self, gpu_slot: usize,
-        qkv: *const f32, alpha_raw: *const f32, beta_raw: *const f32, gate_in: *const f32,
-        ssm_a: *const f32, ssm_dt_bias: *const f32, ssm_norm_w: *const f32,
-        ssm_state: *mut f32, ssm_snaps: QdSlotPtrs16,
-        d_meta: *const QdTreeMeta,
-        out: *mut f32, m: usize, num_heads: usize, head_dim: usize, qk_groups: usize, eps: f32,
-    ) -> Result<()> {
-        #[cfg(feature = "cuda_linked")]
-        {
-            ck(unsafe {
-                qd_gdn_recurrent_step_tree(
-                    self.handle, gpu_slot as c_int,
-                    qkv, alpha_raw, beta_raw, gate_in, ssm_a, ssm_dt_bias, ssm_norm_w,
-                    ssm_state, ssm_snaps, d_meta, out,
-                    m as c_int, num_heads as c_int, head_dim as c_int, qk_groups as c_int, eps,
-                )
-            }, "qd_gdn_recurrent_step_tree")
-        }
-        #[cfg(not(feature = "cuda_linked"))]
-        { let _ = (gpu_slot, qkv, alpha_raw, beta_raw, gate_in, ssm_a, ssm_dt_bias, ssm_norm_w, ssm_state, ssm_snaps, d_meta, out, m, num_heads, head_dim, qk_groups, eps); Err(QdError::Cuda(-1, "No CUDA".into())) }
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn qsa_tree_attn(
         &self, gpu_slot: usize,
         q: *const f32, k_cache_q8: *const c_void, v_cache_q8: *const c_void,
@@ -1843,15 +1673,6 @@ impl CudaRuntime {
         }
         #[cfg(not(feature = "cuda_linked"))]
         { let _ = (gpu_slot, k_cache_q8, v_cache_q8, start_pos, src_offsets, count, n_kv_heads, head_dim); Err(QdError::Cuda(-1, "No CUDA".into())) }
-    }
-
-    pub fn bf16_to_q4_0_soa(
-        &self, gpu_slot: usize, src_bf16_gpu: *const c_void, dst_q4_0_soa_gpu: *mut c_void, n: usize, k: usize,
-    ) -> Result<()> {
-        #[cfg(feature = "cuda_linked")]
-        { ck(unsafe { qd_bf16_to_q4_0_soa(self.handle, gpu_slot as c_int, src_bf16_gpu, dst_q4_0_soa_gpu, n as c_int, k as c_int) }, "qd_bf16_to_q4_0_soa") }
-        #[cfg(not(feature = "cuda_linked"))]
-        { let _ = (gpu_slot, src_bf16_gpu, dst_q4_0_soa_gpu, n, k); Err(QdError::Cuda(-1, "No CUDA".into())) }
     }
 
     pub fn q8_0_soa_to_q4_0_soa(
@@ -2006,78 +1827,6 @@ impl CudaRuntime {
             let _ = (gpu_slot, topk_ids_gpu, topk_w_gpu, exp_gate_ptrs_gpu, exp_up_ptrs_gpu, exp_down_ptrs_gpu, exp_gpu_slot_gpu, target_gpu, gate_dtype, down_dtype, x_gpu, accum_gpu, m, e, k_used, h, ffn);
             Err(QdError::Cuda(-1, "No CUDA".into()))
         }
-    }
-
-    pub fn mirror_topk_g0_to_g1(
-        &self,
-        ids_g0: *const i32, w_g0: *const f32,
-        ids_g1: *mut i32, w_g1: *mut f32,
-        topk_count: usize,
-    ) -> Result<()> {
-        #[cfg(feature = "cuda_linked")]
-        { ck(unsafe { qd_mirror_topk_g0_to_g1(self.handle, ids_g0, w_g0, ids_g1, w_g1, topk_count as c_int) }, "qd_mirror_topk_g0_to_g1") }
-        #[cfg(not(feature = "cuda_linked"))]
-        { let _ = (ids_g0, w_g0, ids_g1, w_g1, topk_count); Ok(()) }
-    }
-
-    pub fn build_cert_q4_from_q6k_soa(
-        &self,
-        gpu_slot: usize,
-        src_q6k_soa_gpu: *const c_void,
-        dst_q4_0_soa_gpu: *mut c_void,
-        dst_r_norm_gpu: *mut f32,
-        v: usize, k: usize,
-    ) -> Result<()> {
-        #[cfg(feature = "cuda_linked")]
-        {
-            ck(unsafe {
-                qd_build_cert_q4_from_q6k_soa(
-                    self.handle, gpu_slot as c_int,
-                    src_q6k_soa_gpu, dst_q4_0_soa_gpu, dst_r_norm_gpu,
-                    v as c_int, k as c_int,
-                )
-            }, "qd_build_cert_q4_from_q6k_soa")
-        }
-        #[cfg(not(feature = "cuda_linked"))]
-        { let _ = (gpu_slot, src_q6k_soa_gpu, dst_q4_0_soa_gpu, dst_r_norm_gpu, v, k); Err(QdError::Cuda(-1, "No CUDA".into())) }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn cert_lmhead_argmax_q4_q6k_soa(
-        &self,
-        gpu_slot: usize,
-        w_q4_soa_gpu: *const c_void,
-        row_r_norm_gpu: *const f32,
-        w_q6k_soa_gpu: *const c_void,
-        x_gpu: *const f32,
-        m: usize, v: usize, k: usize,
-    ) -> Result<()> {
-        #[cfg(feature = "cuda_linked")]
-        {
-            ck(unsafe {
-                qd_cert_lmhead_argmax_q4_q6k_soa(
-                    self.handle, gpu_slot as c_int,
-                    w_q4_soa_gpu, row_r_norm_gpu, w_q6k_soa_gpu, x_gpu,
-                    m as c_int, v as c_int, k as c_int,
-                )
-            }, "qd_cert_lmhead_argmax_q4_q6k_soa")
-        }
-        #[cfg(not(feature = "cuda_linked"))]
-        { let _ = (gpu_slot, w_q4_soa_gpu, row_r_norm_gpu, w_q6k_soa_gpu, x_gpu, m, v, k); Err(QdError::Cuda(-1, "No CUDA".into())) }
-    }
-
-    pub fn cert_lmhead_read_surv_counts(&self, gpu_slot: usize, out_counts: &mut [i32]) -> Result<()> {
-        #[cfg(feature = "cuda_linked")]
-        {
-            ck(unsafe {
-                qd_cert_lmhead_read_surv_counts(
-                    self.handle, gpu_slot as c_int,
-                    out_counts.len() as c_int, out_counts.as_mut_ptr(),
-                )
-            }, "qd_cert_lmhead_read_surv_counts")
-        }
-        #[cfg(not(feature = "cuda_linked"))]
-        { let _ = (gpu_slot, out_counts); Err(QdError::Cuda(-1, "No CUDA".into())) }
     }
 
     // =========================================================================
@@ -2702,19 +2451,6 @@ impl CudaRuntime {
         { let _ = (gpu_slot, w_gate_iq4xs, w_up_q4k, x_gpu, act_out, m, h, ffn); Err(QdError::Cuda(-1, "No CUDA".into())) }
     }
 
-    pub fn f32_to_q8_0_soa(
-        &self, gpu_slot: usize, src_f32_gpu: *const f32, dst_soa_gpu: *mut c_void, n: usize, k: usize,
-    ) -> Result<()> {
-        #[cfg(feature = "cuda_linked")]
-        {
-            ck(unsafe {
-                qd_f32_to_q8_0_soa(self.handle, gpu_slot as c_int, src_f32_gpu, dst_soa_gpu, n as c_int, k as c_int)
-            }, "qd_f32_to_q8_0_soa")
-        }
-        #[cfg(not(feature = "cuda_linked"))]
-        { let _ = (gpu_slot, src_f32_gpu, dst_soa_gpu, n, k); Err(QdError::Cuda(-1, "No CUDA".into())) }
-    }
-
     pub fn sample_batch_gumbel_launch(
         &self, gpu_slot: usize, logits_gpu: *const f32, d_sample_meta: *const QdSampleMeta, m: usize, v: usize,
     ) -> Result<()> {
@@ -2813,6 +2549,7 @@ impl Drop for CudaRuntime {
 
 /// Safe Pure-Rust wrapper around Dual-Socket NUMA 50/50 Row-Split Cold Expert Pool + 24C Physical Worker Pool
 pub struct NumaColdPool {
+    #[cfg_attr(not(feature = "cuda_linked"), allow(dead_code))]
     handle: *mut QdNumaColdPool,
 }
 
@@ -2899,6 +2636,7 @@ impl Drop for NumaColdPool {
 
 /// Lock-free Per-Socket 12-Core NUMA-Local Cold Expert Pool (Socket 0 <-> GPU 0, Socket 1 <-> GPU 1!)
 pub struct SocketColdPool {
+    #[cfg_attr(not(feature = "cuda_linked"), allow(dead_code))]
     handle: *mut QdSocketColdPool,
 }
 

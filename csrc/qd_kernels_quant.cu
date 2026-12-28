@@ -2761,20 +2761,6 @@ int qd_linear_forward_ex(
     return (int)cudaGetLastError();
 }
 
-int qd_linear_forward_scaled(
-    QdRuntimeHandle* rt,
-    int gpu_slot,
-    const void* weight_gpu,
-    int weight_dtype,
-    const float* x_gpu,
-    float* y_gpu,
-    int M, int N, int K,
-    float scale,
-    int add_to_y
-) {
-    return qd_linear_forward_ex(rt, gpu_slot, weight_gpu, weight_dtype, x_gpu, y_gpu, M, N, K, scale, add_to_y, 0);
-}
-
 int qd_linear_forward(
     QdRuntimeHandle* rt,
     int gpu_slot,
@@ -3003,25 +2989,6 @@ int qd_argmax_batch_readback(
     cudaStream_t st = rt->compute_streams[gpu_slot];
     uint32_t* d_out = rt->d_argmax_idxs[gpu_slot] + 256;
     cudaError_t e = cudaMemcpyAsync(out_idxs_host, d_out, (size_t)M * sizeof(uint32_t), cudaMemcpyDeviceToHost, st);
-    if (e != cudaSuccess) return (int)e;
-    return (int)cudaStreamSynchronize(st);
-}
-
-int qd_argmax_val_batch_readback(
-    QdRuntimeHandle* rt,
-    int gpu_slot,
-    int M,
-    uint32_t* out_idxs_host,
-    float* out_vals_host
-) {
-    if (!rt || !out_idxs_host || !out_vals_host || M <= 0 || M > 32) return -1;
-    cudaSetDevice(rt->gpu_ids[gpu_slot]);
-    cudaStream_t st = rt->compute_streams[gpu_slot];
-    uint32_t* d_out_idx = rt->d_argmax_idxs[gpu_slot] + 256;
-    float*    d_out_val = rt->d_argmax_vals[gpu_slot] + 256;
-    cudaError_t e = cudaMemcpyAsync(out_idxs_host, d_out_idx, (size_t)M * sizeof(uint32_t), cudaMemcpyDeviceToHost, st);
-    if (e != cudaSuccess) return (int)e;
-    e = cudaMemcpyAsync(out_vals_host, d_out_val, (size_t)M * sizeof(float), cudaMemcpyDeviceToHost, st);
     if (e != cudaSuccess) return (int)e;
     return (int)cudaStreamSynchronize(st);
 }

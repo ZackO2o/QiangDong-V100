@@ -254,13 +254,11 @@ struct PipelineStage {
     // Zero-PCIe VRAM L1 GDN Prefix Checkpoints [vslot][local_gdn_idx] (FP16 SSM -> ~27-34 MiB/slot, 0.06ms restore!)
     vram_gdn_conv: Vec<Vec<*mut f32>>,
     vram_gdn_ssm: Vec<Vec<*mut c_void>>,
-    // Final stage only: Output GR + 248K LM Head + v12.0 0-ULP Certified Q4->Q6K Coarse Head
+    // Final stage only: Output GR + 248K LM Head
     output_weight: Option<StageTensor>,
     output_hc_norm: Option<StageTensor>,
     output_hc_down: Option<StageTensor>,
     output_hc_up: Option<StageTensor>,
-    cert_head_q4: *mut c_void,
-    cert_head_rnorm: *mut f32,
     // Lock-free 12-core NUMA-local cold expert pool for THIS stage's cold experts!
     cold_pool: Option<SocketColdPool>,
 }
@@ -784,24 +782,7 @@ impl PipelineBatchEngine {
                 return Ok(StageTensor { ptr, dtype: TensorDType::F16, gpu_slot: gpu, bytes: f16_buf.len() });
             }
             if info.dtype == TensorDType::F32 && name.ends_with(".ffn_gate_inp.weight") {
-                // Keep 512-expert MoE router in exact F16 by default (0 routing perturbation on complex reasoning);
-                // optional Q8_0_SOA via QD_ROUTER_Q8=1.
-                let use_router_q8 = use_q8_soa
-                    && std::env::var("QD_ROUTER_Q8").map(|v| v == "1").unwrap_or(false)
-                    && info.dims.len() == 2
-                    && (info.dims[0] as usize) % 32 == 0;
-                if use_router_q8 {
-                    let k = info.dims[0] as usize;
-                    let n = info.dims[1] as usize;
-                    let tmp_f32 = rt.malloc_gpu(gpu, bytes.len())?;
-                    rt.upload_bytes(gpu, tmp_f32, bytes, false)?;
-                    let soa_bytes = (n * k) + (n * (k / 32) * 2);
-                    let dst_soa = rt.malloc_gpu(gpu, soa_bytes)?;
-                    rt.f32_to_q8_0_soa(gpu, tmp_f32 as *const f32, dst_soa, n, k)?;
-                    rt.sync_gpu(gpu)?;
-                    rt.free_gpu(gpu, tmp_f32);
-                    return Ok(StageTensor { ptr: dst_soa, dtype: TensorDType::Q8_0Soa, gpu_slot: gpu, bytes: soa_bytes });
-                }
+                // Keep 512-expert MoE router in exact F16 (zero routing perturbation on complex reasoning)
                 let n_f32 = bytes.len() / 4;
                 let mut f16_buf = vec![0u8; n_f32 * 2];
                 for (i, ch) in bytes.chunks_exact(4).enumerate() {
@@ -1125,28 +1106,6 @@ impl PipelineBatchEngine {
                 rt.upload_bytes(s_idx, u_pool, &u_raw[..cnt * moe.up_exp_bytes], false)?;
                 rt.upload_bytes(s_idx, d_pool, &d_raw[..cnt * moe.down_exp_bytes], false)?;
 
-                // Disabled by default: AoS IQ2_S/IQ3_XXS/IQ3_S preserves single-cacheline locality on Volta HBM2.
-                let want_iq_soa = std::env::var("QD_IQ_SOA").map(|v| v == "1").unwrap_or(false);
-                if want_iq_soa
-                    && cnt == cfg.expert_count
-                    && moe.hot_gate_dtype == moe.hot_up_dtype
-                    && matches!(moe.hot_gate_dtype, TensorDType::IQ2S | TensorDType::IQ3XXS | TensorDType::IQ3S)
-                    && h == 2560
-                    && (cfg.expert_ffn_len & 31) == 0
-                {
-                    let src_dt = moe.hot_gate_dtype;
-                    rt.repack_iq_experts_soa(s_idx, src_dt, g_pool, cnt, cfg.expert_ffn_len, h)?;
-                    rt.repack_iq_experts_soa(s_idx, src_dt, u_pool, cnt, cfg.expert_ffn_len, h)?;
-                    let dst_dt = match src_dt {
-                        TensorDType::IQ2S => TensorDType::IQ2SSoa,
-                        TensorDType::IQ3XXS => TensorDType::IQ3XXSSoa,
-                        TensorDType::IQ3S => TensorDType::IQ3SSoa,
-                        other => other,
-                    };
-                    moe.hot_gate_dtype = dst_dt;
-                    moe.hot_up_dtype = dst_dt;
-                }
-
                 for e in 0..cnt {
                     moe.hot_slot_map[e] = e as i32;
                     moe.hot_gate_ptrs.push(unsafe { (g_pool as *mut u8).add(e * moe.gate_exp_bytes) as *mut c_void });
@@ -1264,8 +1223,6 @@ impl PipelineBatchEngine {
                 vram_gdn_conv: Vec::new(),
                 vram_gdn_ssm: Vec::new(),
                 output_weight, output_hc_norm, output_hc_down, output_hc_up,
-                cert_head_q4: std::ptr::null_mut(),
-                cert_head_rnorm: std::ptr::null_mut(),
                 cold_pool,
             });
         }
@@ -1508,30 +1465,6 @@ impl PipelineBatchEngine {
             }
         }
 
-        // v12.0: Optional 0-ULP Mathematically Certified Q4_0_SOA -> Q6_K_SOA Target LM Head
-        // Opt-in via QD_CERT_LMH=1 (for Q6_K_SOA at 6.56 bpw, Q4_0 at 4.5 bpw has only 1.45x ratio
-        // so full-vocab fallback tax outweighs savings; ideal for FP16/Q8_0 heads where ratio is 2-3.5x).
-        let want_cert_lmh = std::env::var("QD_CERT_LMH").map(|v| v == "1").unwrap_or(false);
-        let mut cert_lmh_on = false;
-        if want_cert_lmh && h == 2560 {
-            if let Some(ref out_w) = stages[last_stage_idx].output_weight {
-                if out_w.dtype == TensorDType::Q6KSoa {
-                    let q4_bytes = cfg.vocab_size * (h / 2) + cfg.vocab_size * (h / 32) * 2;
-                    let rnorm_bytes = cfg.vocab_size * 4;
-                    let (free_last, _) = rt.mem_info(last_gpu)?;
-                    if free_last > (q4_bytes + rnorm_bytes) as u64 + VRAM_HEADROOM_BYTES {
-                        let q4_ptr = rt.malloc_gpu(last_gpu, q4_bytes)?;
-                        let rn_ptr = rt.malloc_gpu(last_gpu, rnorm_bytes)? as *mut f32;
-                        rt.build_cert_q4_from_q6k_soa(last_gpu, out_w.ptr, q4_ptr, rn_ptr, cfg.vocab_size, h)?;
-                        rt.sync_gpu(last_gpu)?;
-                        stages[last_stage_idx].cert_head_q4 = q4_ptr;
-                        stages[last_stage_idx].cert_head_rnorm = rn_ptr;
-                        cert_lmh_on = true;
-                    }
-                }
-            }
-        }
-
         // Zero-PCIe VRAM L1 GDN Prefix Cache: allocate up to 2 FP16 GDN checkpoint slots across stages
         // ONLY when every stage keeps >= 340 MiB free headroom for CUDA Graphs (~0.06ms on-GPU restore vs 6ms PCIe!)
         let vram_l1_slots: usize = {
@@ -1572,9 +1505,9 @@ impl PipelineBatchEngine {
         let (f0, t0_m) = rt.mem_info(0)?;
         let (f1, t1_m) = if ngpu >= 2 { rt.mem_info(1)? } else { (0, 0) };
         eprintln!(
-            "[QiangDong v1.0.0 PipelineBatch] Loaded {} | 2-Stage Split L0..{}/L{}..47 | {} Slots @ {} ctx (concurrent/slot={}, YaRN={:.2}x, BatchedMTP=K{} min_p={:.2}, CertLMH={}) | Hot Experts: {}/{} ({:.1}%) | GPU0 {:.2}/{:.2} GiB | GPU1 {:.2}/{:.2} GiB | {:.2}s",
+            "[QiangDong v1.0.0 PipelineBatch] Loaded {} | 2-Stage Split L0..{}/L{}..47 | {} Slots @ {} ctx (concurrent/slot={}, YaRN={:.2}x, BatchedMTP=K{} min_p={:.2}) | Hot Experts: {}/{} ({:.1}%) | GPU0 {:.2}/{:.2} GiB | GPU1 {:.2}/{:.2} GiB | {:.2}s",
             cfg.name, split_layer - 1, split_layer, max_slots, max_seq_len, slot_concurrent_limit, yarn_scale,
-            batch_spec_k, mtp_min_p, if cert_lmh_on { "ON" } else { "OFF" },
+            batch_spec_k, mtp_min_p,
             total_promoted, cfg.block_count * cfg.expert_count, hot_pct,
             (t0_m - f0) as f64 / 1073741824.0, t0_m as f64 / 1073741824.0,
             (t1_m - f1) as f64 / 1073741824.0, t1_m as f64 / 1073741824.0,
@@ -2280,31 +2213,17 @@ impl PipelineBatchEngine {
                         rt.linear_forward(g, out_up.ptr, out_up.dtype, a.d_gr_lo, a.d_gr_up, 1, hc * h, cfg.hc_low_rank, false)?;
                         rt.gr_gated_mean(g, a.d_xn, a.d_gr_up, a.d_hidden, 1, hc, h)?;
                     }
-                    if graph_mode == 4 && !st.cert_head_q4.is_null() && out_w.dtype == TensorDType::Q6KSoa && h == 2560 {
-                        rt.cert_lmhead_argmax_q4_q6k_soa(
-                            g, st.cert_head_q4 as *const c_void, st.cert_head_rnorm as *const f32,
-                            out_w.ptr, a.d_hidden, 1, cfg.vocab_size, h,
-                        )?;
-                    } else {
-                        rt.linear_forward_ex(g, out_w.ptr, out_w.dtype, a.d_hidden, a.d_logits, 1, cfg.vocab_size, h, 1.0, false, out_q8)?;
-                        if graph_mode == 4 {
-                            rt.argmax_batch_launch(g, a.d_logits, 1, cfg.vocab_size)?;
-                        }
+                    rt.linear_forward_ex(g, out_w.ptr, out_w.dtype, a.d_hidden, a.d_logits, 1, cfg.vocab_size, h, 1.0, false, out_q8)?;
+                    if graph_mode == 4 {
+                        rt.argmax_batch_launch(g, a.d_logits, 1, cfg.vocab_size)?;
                     }
                 } else {
                     let (out_q8, _) = Self::stage_gr_read_ex(rt, cfg, st, None, 0, false, out_norm, out_down, out_up, None, 0, m, is_q8_consumer(out_w.dtype))?;
-                    if graph_mode == 1 && !st.cert_head_q4.is_null() && m <= 20 && out_w.dtype == TensorDType::Q6KSoa && h == 2560 {
-                        rt.cert_lmhead_argmax_q4_q6k_soa(
-                            g, st.cert_head_q4 as *const c_void, st.cert_head_rnorm as *const f32,
-                            out_w.ptr, a.d_hidden, m, cfg.vocab_size, h,
-                        )?;
-                    } else {
-                        rt.linear_forward_ex(g, out_w.ptr, out_w.dtype, a.d_hidden, a.d_logits, m, cfg.vocab_size, h, 1.0, false, out_q8)?;
-                        if graph_mode == 1 {
-                            rt.argmax_batch_launch(g, a.d_logits, m, cfg.vocab_size)?;
-                        } else if graph_mode == 2 {
-                            rt.sample_batch_gumbel_launch(g, a.d_logits, a.d_sample_meta, m, cfg.vocab_size)?;
-                        }
+                    rt.linear_forward_ex(g, out_w.ptr, out_w.dtype, a.d_hidden, a.d_logits, m, cfg.vocab_size, h, 1.0, false, out_q8)?;
+                    if graph_mode == 1 {
+                        rt.argmax_batch_launch(g, a.d_logits, m, cfg.vocab_size)?;
+                    } else if graph_mode == 2 {
+                        rt.sample_batch_gumbel_launch(g, a.d_logits, a.d_sample_meta, m, cfg.vocab_size)?;
                     }
                 }
             }
@@ -3132,35 +3051,23 @@ impl PipelineBatchEngine {
             logits_out,
         ) {
             Self::stage_gr_read(rt, cfg, st, None, out_norm, out_down, out_up, None, m)?;
-            if l_out.len() == m && sample_meta.is_none() && !st.cert_head_q4.is_null() && m <= 20 && out_w.dtype == TensorDType::Q6KSoa && h == 2560 {
+            rt.linear_forward(g, out_w.ptr, out_w.dtype, st.arena.d_hidden, st.arena.d_logits, m, cfg.vocab_size, h, false)?;
+            if l_out.len() == m {
                 let mut tok_ids = vec![0u32; m];
-                rt.cert_lmhead_argmax_q4_q6k_soa(
-                    g, st.cert_head_q4 as *const c_void, st.cert_head_rnorm as *const f32,
-                    out_w.ptr, st.arena.d_hidden, m, cfg.vocab_size, h,
-                )?;
-                rt.argmax_batch_readback(g, m, &mut tok_ids)?;
+                if let Some(sm) = sample_meta {
+                    rt.upload_bytes(g, st.arena.d_sample_meta as *mut c_void, unsafe {
+                        std::slice::from_raw_parts((sm as *const QdSampleMeta) as *const u8, std::mem::size_of::<QdSampleMeta>())
+                    }, false)?;
+                    rt.sample_batch_gumbel_launch(g, st.arena.d_logits, st.arena.d_sample_meta, m, cfg.vocab_size)?;
+                    rt.sample_batch_gumbel_readback(g, m, &mut tok_ids)?;
+                } else {
+                    rt.argmax_batch_f32(g, st.arena.d_logits, m, cfg.vocab_size, &mut tok_ids)?;
+                }
                 for ti in 0..m {
                     l_out[ti] = f32::from_bits(tok_ids[ti]);
                 }
             } else {
-                rt.linear_forward(g, out_w.ptr, out_w.dtype, st.arena.d_hidden, st.arena.d_logits, m, cfg.vocab_size, h, false)?;
-                if l_out.len() == m {
-                    let mut tok_ids = vec![0u32; m];
-                    if let Some(sm) = sample_meta {
-                        rt.upload_bytes(g, st.arena.d_sample_meta as *mut c_void, unsafe {
-                            std::slice::from_raw_parts((sm as *const QdSampleMeta) as *const u8, std::mem::size_of::<QdSampleMeta>())
-                        }, false)?;
-                        rt.sample_batch_gumbel_launch(g, st.arena.d_logits, st.arena.d_sample_meta, m, cfg.vocab_size)?;
-                        rt.sample_batch_gumbel_readback(g, m, &mut tok_ids)?;
-                    } else {
-                        rt.argmax_batch_f32(g, st.arena.d_logits, m, cfg.vocab_size, &mut tok_ids)?;
-                    }
-                    for ti in 0..m {
-                        l_out[ti] = f32::from_bits(tok_ids[ti]);
-                    }
-                } else {
-                    rt.download_f32(g, &mut l_out[..m * cfg.vocab_size], st.arena.d_logits)?;
-                }
+                rt.download_f32(g, &mut l_out[..m * cfg.vocab_size], st.arena.d_logits)?;
             }
         }
 
@@ -3745,11 +3652,10 @@ impl PipelineBatchEngine {
         let mut staged_on_gpu1: Option<(Vec<usize>, Vec<i32>, Vec<i32>, usize, u8, f32)> = None;
         let mut idle_since: Option<Instant> = None;
         let gpu_sample_on = std::env::var("QD_GPU_SAMPLE").map(|v| v != "0").unwrap_or(true);
-        let cert_lmh_active = self.stages.last().map(|s| !s.cert_head_q4.is_null()).unwrap_or(false);
         let build_sample_meta = |sids: &[usize], start_poss: &[i32], spec_s: usize, sls: &[Option<ActiveSlot>]| -> (usize, Option<QdSampleMeta>) {
             let m = sids.len() * spec_s;
             let all_greedy = sids.iter().all(|&i| sls[i].as_ref().map(|s| s.params.temperature <= 0.0).unwrap_or(false));
-            if all_greedy && (cert_lmh_active || !gpu_sample_on) {
+            if all_greedy && !gpu_sample_on {
                 return (m, None);
             }
             // Unify greedy (inv_temp=0.0) & T>0 into ONE single GPU-sampler CUDA Graph (halves graph VRAM!)
@@ -5167,17 +5073,6 @@ impl PipelineBatchEngine {
             if allowed_mtp == 0 {
                 continue;
             }
-            // Only use CPU fast-bypass when GPU MTP is NOT active (when MTP is ON, neural drafting
-            // accurately predicts changing JSON counters/fields at 220+ tok/s vs 69 tok/s for blind N-gram!).
-            let allow_bypass = std::env::var("QD_CPU_BYPASS_WITH_MTP").map(|v| v == "1").unwrap_or(false);
-            if allow_bypass && sids.len() == 1 && allowed_chain >= 3 {
-                if let Some(cpu_fast) = sl.cpu_drafter.propose_fast_bypass(allowed_chain) {
-                    sl.draft_tokens = cpu_fast;
-                    sl.mtp_skipped_last_step = true;
-                    sl.mtp_skipped_tok = ptok;
-                    continue;
-                }
-            }
             // C1 TreeWY Dynamic Confidence Speculative Tree Drafting (Top-2 branching on uncertain tokens, TVD=0!)
             let want_tree = single_user_on_engine
                 && sids.len() == 1
@@ -5555,22 +5450,12 @@ impl PipelineBatchEngine {
                     let allowed_mtp = slot_mtp_cap.min(rem_ctx).min(rem_gen).min(rem_mtp);
                     let allowed_chain = group_chain_cap.min(rem_ctx).min(rem_gen).min(rem_mtp);
                     if allowed_mtp == 0 { continue; }
-                    let allow_bypass = std::env::var("QD_CPU_BYPASS_WITH_MTP").map(|v| v == "1").unwrap_or(false);
-                    if allow_bypass && alive_sids.len() == 1 && allowed_chain >= 3 {
-                        if let Some(cpu_fast) = sl.cpu_drafter.propose_fast_bypass(allowed_chain) {
-                            sl.draft_tokens = cpu_fast;
-                            sl.mtp_skipped_last_step = true;
-                            sl.mtp_skipped_tok = ptok;
-                            continue;
-                        }
-                    }
                     // C1 TreeWY re-draft right after transitioning from linear/fast-bypass step back to solo C1!
                     let want_tree = single_user_on_engine
                         && alive_sids.len() == 1
                         && st_last.all_layers_resident
                         && sl.mrope_pos_delta == 0
-                        && sl.params.control_vector_scale.unwrap_or(0.0) == 0.0
-                        && std::env::var("QD_BATCH_TREE").map(|v| v != "0").unwrap_or(true);
+                        && sl.params.control_vector_scale.unwrap_or(0.0) == 0.0;
                     if want_tree {
                         sl.mtp_skipped_last_step = false;
                         let max_nodes = (1 + allowed_mtp).min(12);
@@ -6004,12 +5889,6 @@ impl Drop for PipelineBatchEngine {
             for &p in &st.d_gdn_c1_ssm_snap_tables { if !p.is_null() { self.rt.free_gpu(g, p as *mut c_void); } }
             for &p in &st.d_gdn_c2_conv_snap_tables { if !p.is_null() { self.rt.free_gpu(g, p as *mut c_void); } }
             for &p in &st.d_gdn_c2_ssm_snap_tables { if !p.is_null() { self.rt.free_gpu(g, p as *mut c_void); } }
-            if !st.cert_head_q4.is_null() {
-                self.rt.free_gpu(g, st.cert_head_q4);
-            }
-            if !st.cert_head_rnorm.is_null() {
-                self.rt.free_gpu(g, st.cert_head_rnorm as *mut c_void);
-            }
         }
         if let Some(ref mut mtp) = self.mtp {
             mtp.free_gpu(&self.rt);

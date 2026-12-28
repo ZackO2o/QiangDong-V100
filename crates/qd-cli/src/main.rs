@@ -7,8 +7,7 @@ use qd_core::{ControlVectorConfig, ExclusivePlan, HardwareProfile, SamplingParam
 use qd_io::GgufArchive;
 use qd_kernels::{probe_devices, CudaRuntime};
 use qd_model::{
-    encode_multimodal_chat, Hy41Engine, PipelineBatchEngine, QiangDongEngine, RgbImage,
-    IMAGE_PLACEHOLDER,
+    BatchRequest, BatchStreamEvent, Hy41Engine, PipelineBatchEngine, RgbImage, IMAGE_PLACEHOLDER,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -330,7 +329,7 @@ fn main() {
                 scale: cv_scale,
                 ..ControlVectorConfig::default()
             };
-            let mut eng = match QiangDongEngine::load(model_path, &gpus, cv_cfg, ctx) {
+            let mut eng = match PipelineBatchEngine::load(model_path, &gpus, cv_cfg, 1, ctx) {
                 Ok(e) => e,
                 Err(e) => { eprintln!("Load failed: {}", e); process::exit(1); }
             };
@@ -339,45 +338,51 @@ fn main() {
                 user_content.push_str(IMAGE_PLACEHOLDER);
             }
             user_content.push_str(&prompt);
-            let (ids, img_embeds) = match encode_multimodal_chat(
-                &eng.tokenizer,
-                &eng.cfg,
-                &eng.rt,
-                eng.vision.as_ref(),
-                &[("user".into(), user_content)],
-                &decoded_images,
-            ) {
-                Ok(pair) => pair,
-                Err(e) => { eprintln!("Vision/prompt encode failed: {}", e); process::exit(1); }
-            };
             let mut params = SamplingParams::default();
             params.max_tokens = max_tokens;
             params.temperature = temp;
 
-            match eng.generate_with_vision(&ids, img_embeds.as_deref().unwrap_or(&[]), &params, |tok| {
-                print!("{}", tok);
-                let _ = std::io::stdout().flush();
-            }) {
-                Ok((_, st)) => {
-                    println!(
-                        "\n\n[QiangDong v1.0.0 Stats] prompt={} tok ({:.1} tok/s) | gen={} tok ({:.2} tok/s) | hot_exp={}/{} ({:.1}%) | spec={}/{} | EP2 GPU0={} / GPU1={}",
-                        st.prompt_tokens,
-                        st.prefill_tok_s,
-                        st.generated_tokens,
-                        st.decode_tok_s,
-                        st.hot_expert_hits,
-                        st.hot_expert_hits + st.cold_expert_misses,
-                        if st.hot_expert_hits + st.cold_expert_misses > 0 {
-                            100.0 * st.hot_expert_hits as f64 / (st.hot_expert_hits + st.cold_expert_misses) as f64
-                        } else { 0.0 },
-                        st.spec_accepted,
-                        st.spec_drafted,
-                        st.gpu0_expert_runs,
-                        st.gpu1_expert_runs
-                    );
+            let (req_tx, req_rx) = std::sync::mpsc::channel();
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+            let _ = req_tx.send(BatchRequest {
+                prompt_tokens: Vec::new(),
+                chat_messages: Some(vec![("user".into(), user_content)]),
+                raw_images: decoded_images,
+                image_embeds: None,
+                enable_thinking: true,
+                mrope_pos_thw: None,
+                mrope_pos_delta: 0,
+                params,
+                reply_tx,
+            });
+            drop(req_tx);
+
+            let printer = std::thread::spawn(move || {
+                for ev in reply_rx {
+                    match ev {
+                        BatchStreamEvent::Token(tok) => {
+                            print!("{}", tok);
+                            let _ = std::io::stdout().flush();
+                        }
+                        BatchStreamEvent::Done(st) => {
+                            let pp_tps = if st.ttft_ms > 0.0 {
+                                (st.prompt_tokens as f64) / (st.ttft_ms / 1000.0)
+                            } else { 0.0 };
+                            println!(
+                                "\n\n[QiangDong v1.0.0 Stats] prompt={} tok ({:.1} tok/s, TTFT={:.1}ms) | gen={} tok ({:.2} tok/s) | total={:.1}ms",
+                                st.prompt_tokens, pp_tps, st.ttft_ms, st.generated_tokens, st.decode_tok_s, st.total_ms
+                            );
+                        }
+                        BatchStreamEvent::Error(e) => eprintln!("\nGenerate error: {}", e),
+                        BatchStreamEvent::Admitted => {}
+                    }
                 }
-                Err(e) => { eprintln!("Generate failed: {}", e); process::exit(1); }
+            });
+            if let Err(e) = eng.run_scheduler_loop(req_rx, true) {
+                eprintln!("Generate failed: {}", e);
+                process::exit(1);
             }
+            let _ = printer.join();
         }
         "bench" if args.len() >= 3 => {
             let model_path = &args[2];
@@ -422,46 +427,68 @@ fn main() {
                 return;
             }
             let cv_cfg = ControlVectorConfig { enabled: false, ..ControlVectorConfig::default() };
-            let mut eng = match QiangDongEngine::load(model_path, &gpus, cv_cfg, ctx) {
+            let mut eng = match PipelineBatchEngine::load(model_path, &gpus, cv_cfg, 1, ctx) {
                 Ok(e) => e,
                 Err(e) => { eprintln!("Load failed: {}", e); process::exit(1); }
+            };
+
+            let run_one = |eng: &mut PipelineBatchEngine, prompt_ids: Vec<u32>, max_t: usize, stream_print: bool| -> Option<qd_model::BatchRequestStats> {
+                let mut p = SamplingParams::default();
+                p.temperature = 0.0;
+                p.max_tokens = max_t;
+                let (req_tx, req_rx) = std::sync::mpsc::channel();
+                let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                let _ = req_tx.send(BatchRequest {
+                    prompt_tokens: prompt_ids,
+                    chat_messages: None,
+                    raw_images: Vec::new(),
+                    image_embeds: None,
+                    enable_thinking: false,
+                    mrope_pos_thw: None,
+                    mrope_pos_delta: 0,
+                    params: p,
+                    reply_tx,
+                });
+                drop(req_tx);
+                let h_rx = std::thread::spawn(move || {
+                    let mut out_st = None;
+                    for ev in reply_rx {
+                        match ev {
+                            BatchStreamEvent::Token(t) if stream_print => { print!("{}", t); let _ = std::io::stdout().flush(); }
+                            BatchStreamEvent::Done(st) => { out_st = Some(st); }
+                            BatchStreamEvent::Error(e) => eprintln!("Bench error: {}", e),
+                            _ => {}
+                        }
+                    }
+                    out_st
+                });
+                if let Err(e) = eng.run_scheduler_loop(req_rx, true) {
+                    eprintln!("Bench scheduler error: {}", e);
+                }
+                h_rx.join().ok().flatten()
             };
 
             println!("\n=== [1] Coherent Output Sanity Check (Qwen3.8-Flash-Next) ===");
             let chat = eng.tokenizer.format_chat(&[("user".into(), "What is the capital of France? Answer in one short sentence.".into())], true);
             let chat_ids = eng.tokenizer.encode(&chat);
-            let mut p0 = SamplingParams::default();
-            p0.temperature = 0.0;
-            p0.max_tokens = tg;
-            match eng.generate(&chat_ids, &p0, |t| { print!("{}", t); let _ = std::io::stdout().flush(); }) {
-                Ok((_, st)) => {
-                    println!(
-                        "\n  -> Prefill: {:.1} tok/s ({} tok, {:.1} ms) | Decode: {:.2} tok/s ({} tok) | Hot={:.1}% | EP2 G0={} / G1={}",
-                        st.prefill_tok_s, st.prompt_tokens, st.prefill_ms, st.decode_tok_s, st.generated_tokens,
-                        100.0 * st.hot_expert_hits as f64 / (st.hot_expert_hits + st.cold_expert_misses).max(1) as f64,
-                        st.gpu0_expert_runs, st.gpu1_expert_runs
-                    );
-                }
-                Err(e) => eprintln!("Sanity err: {}", e),
+            if let Some(st) = run_one(&mut eng, chat_ids, tg, true) {
+                let pp_tps = if st.ttft_ms > 0.0 { (st.prompt_tokens as f64) / (st.ttft_ms / 1000.0) } else { 0.0 };
+                println!(
+                    "\n  -> Prefill: {:.1} tok/s ({} tok, {:.1} ms) | Decode: {:.2} tok/s ({} tok) | Hot={:.1}%",
+                    pp_tps, st.prompt_tokens, st.ttft_ms, st.decode_tok_s, st.generated_tokens, eng.hot_expert_pct
+                );
             }
 
-            println!("\n=== [2] Cold Prefill Roofline Benchmark (Volta WMMA.884 Batched) ===");
+            println!("\n=== [2] Cold Prefill Roofline Benchmark (Volta HMMA.884) ===");
             for &pp in &pp_list {
                 if pp + 8 > ctx { continue; }
                 let synthetic: Vec<u32> = (0..pp).map(|k| ((k * 131 + 1000) % 50000) as u32).collect();
-                let mut pb = SamplingParams::default();
-                pb.temperature = 0.0;
-                pb.max_tokens = 4;
-                match eng.generate(&synthetic, &pb, |_| {}) {
-                    Ok((_, st)) => {
-                        println!(
-                            "  pp{:4}: {:8.1} tok/s ({:7.1} ms) | hot={:.1}% | EP2 GPU0={} / GPU1={}",
-                            pp, st.prefill_tok_s, st.prefill_ms,
-                            100.0 * st.hot_expert_hits as f64 / (st.hot_expert_hits + st.cold_expert_misses).max(1) as f64,
-                            st.gpu0_expert_runs, st.gpu1_expert_runs
-                        );
-                    }
-                    Err(e) => eprintln!("  pp{} err: {}", pp, e),
+                if let Some(st) = run_one(&mut eng, synthetic, 4, false) {
+                    let pp_tps = if st.ttft_ms > 0.0 { (st.prompt_tokens as f64) / (st.ttft_ms / 1000.0) } else { 0.0 };
+                    println!(
+                        "  pp{:4}: {:8.1} tok/s ({:7.1} ms) | hot={:.1}%",
+                        pp, pp_tps, st.ttft_ms, eng.hot_expert_pct
+                    );
                 }
             }
         }

@@ -225,6 +225,30 @@ pub fn run_batch_server(mut engine: PipelineBatchEngine, bind_addr: &str) -> std
         }
     });
 
+    // Silent 1-call startup warmup so downstream Request #1 hits warm CUDA Graphs & allocator (0 cold-start tax!)
+    {
+        let (w_tx, w_rx) = mpsc::channel();
+        let mut wp = SamplingParams::default();
+        wp.max_tokens = 12;
+        if handle.req_tx.send(BatchRequest {
+            prompt_tokens: Vec::new(),
+            chat_messages: Some(vec![("user".into(), "Hello".into())]),
+            raw_images: Vec::new(),
+            image_embeds: None,
+            enable_thinking: false,
+            mrope_pos_thw: None,
+            mrope_pos_delta: 0,
+            params: wp,
+            reply_tx: w_tx,
+        }).is_ok() {
+            for ev in w_rx {
+                if matches!(ev, BatchStreamEvent::Done(_) | BatchStreamEvent::Error(_)) {
+                    break;
+                }
+            }
+        }
+    }
+
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {

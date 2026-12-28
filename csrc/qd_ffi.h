@@ -99,17 +99,6 @@ int qd_linear_forward_ex(
 );
 
 // Scaled accumulate variant for M=1 zero-sync MoE down_proj: Y += scale * (X * W^T)
-int qd_linear_forward_scaled(
-    QdRuntimeHandle* rt,
-    int gpu_slot,
-    const void* weight_gpu,
-    int weight_dtype,
-    const float* x_gpu,
-    float* y_gpu,
-    int M, int N, int K,
-    float scale,
-    int add_to_y
-);
 
 // Fast pinned-staged cold weight upload (copies pageable mmap -> pinned ring -> async PCIe DMA!)
 
@@ -367,13 +356,6 @@ int qd_mirror_gpu0_to_gpu1_f32(
 );
 
 // v6.0 Zero-VRAM Async Overlapped Mirror (runs concurrently with GPU 0 SharedExpert + Router + TopK!)
-int qd_mirror_gpu0_to_gpu1_async_start(
-    QdRuntimeHandle* rt,
-    const float* src_gpu0,
-    float* dst_gpu1,
-    int count
-);
-int qd_mirror_gpu0_to_gpu1_async_wait(QdRuntimeHandle* rt);
 
 // One-way FP16 EP=2 reduce: GPU 0 d_accum += GPU 1 d_accum (+ optional CPU cold expert output!)
 // 4x less PCIe traffic than full FP32 AllReduce!
@@ -549,22 +531,9 @@ typedef struct QdPrefetchColdBuffers {
     int   max_slots_per_gpu;
 } QdPrefetchColdBuffers;
 
-int qd_prefetch_cold_start(
-    QdRuntimeHandle* rt,
-    const QdPrefetchColdBuffers* bufs,
-    const uint8_t* gate_raw,
-    const uint8_t* up_raw,
-    const uint8_t* down_raw,
-    size_t gate_exp_bytes,
-    size_t up_exp_bytes,
-    size_t down_exp_bytes,
-    const int32_t* g0_eids, int g0_num,
-    const int32_t* g1_eids, int g1_num
-);
 
 int qd_prefetch_cold_wait(QdRuntimeHandle* rt);
 
-int qd_mark_moe_done(QdRuntimeHandle* rt);
 
 // 7-Launch Dual-Stream Fused [Gate; Up] N=1280 Volta cuBLAS HMMA.884 MoE Expert Runner
 int qd_moe_run_expert_fused_hmma(
@@ -698,19 +667,6 @@ int qd_gdn_recurrent_step_batch(
 );
 
 // Single-Launch Multi-Step GDN Conv1D + Recurrence WITH In-Kernel Per-Step Rollback Snapshots (M <= 5)!
-int qd_gdn_conv1d_silu_snap(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const float* qkv_in, const float* conv_w,
-    float* conv_state, QdSlotPtrs8 conv_snaps, float* qkv_out,
-    int M, int C
-);
-int qd_gdn_recurrent_step_snap(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const float* qkv, const float* alpha_raw, const float* beta_raw, const float* gate_in,
-    const float* ssm_a, const float* ssm_dt_bias, const float* ssm_norm_w,
-    float* ssm_state, QdSlotPtrs8 ssm_snaps, float* out,
-    int M, int num_heads, int head_dim, int qk_groups, float eps
-);
 
 // Fused Multi-Token (M = 1..5) GR Inject + RMSNorm + Direct Q8_1 Quantize (dim3(4, M) blocks!)
 int qd_gr_inject_norm_q8_mt(
@@ -729,8 +685,6 @@ int qd_gr_up_gated_mean_mt_q8_soa(
 );
 
 // v8.0 Zero-Thread Small-Payload Async Mirror & Fused Single-Sync Overlapped Relay (GPU0 -> GPU1!)
-int qd_mirror_small_start(QdRuntimeHandle* rt, const float* src_gpu0, int count);
-int qd_mirror_small_finish(QdRuntimeHandle* rt, float* dst_gpu1, float* x_host_out, int count);
 int qd_relay_hidden_and_topk_start(QdRuntimeHandle* rt, const float* hidden_g0, int hidden_count, const int32_t* ids_g0, const float* w_g0, int topk_count, int hidden_already_started);
 int qd_relay_hidden_and_topk_finish(QdRuntimeHandle* rt, float* hidden_g1, int hidden_count, int32_t* ids_g1, float* w_g1, int topk_count);
 
@@ -843,12 +797,6 @@ int qd_moe_prefill_hmma_from_topk(
 );
 
 // v11.0 Fast Cross-GPU TopK Mirror (GPU 0 -> GPU 1 via pinned staging, up to M=4096 x 10 = 40960 entries!)
-int qd_mirror_topk_g0_to_g1(
-    QdRuntimeHandle* rt,
-    const int32_t* ids_g0, const float* w_g0,
-    int32_t* ids_g1, float* w_g1,
-    int topk_count
-);
 
 // MTP Runtime Helpers (pruned CJK vocab LM head, BF16->Q8_0_SOA, input fuse, argmax+prob)
 int qd_gather_raw_rows(
@@ -904,7 +852,6 @@ int qd_argmax_prob_batch_f32(
 // v10.0 Graph-Capturable Argmax / Argmax+Prob Split Launch + Readback!
 int qd_argmax_batch_launch(QdRuntimeHandle* rt, int gpu_slot, const float* logits_gpu, int M, int V);
 int qd_argmax_batch_readback(QdRuntimeHandle* rt, int gpu_slot, int M, uint32_t* out_idxs_host);
-int qd_argmax_val_batch_readback(QdRuntimeHandle* rt, int gpu_slot, int M, uint32_t* out_idxs_host, float* out_vals_host);
 int qd_argmax_prob_batch_launch(QdRuntimeHandle* rt, int gpu_slot, const float* logits_gpu, int B, int V);
 int qd_argmax_prob_batch_readback(QdRuntimeHandle* rt, int gpu_slot, int B, uint32_t* out_idx_host, float* out_prob_host);
 // v10.0 Pass #17: Zero-Cost Top-2 Softmax (finds 2nd-best token & prob during exact same softmax pass!)
@@ -933,14 +880,6 @@ int qd_gdn_conv1d_silu_tree(
     float* conv_state, QdSlotPtrs16 conv_snaps,
     const QdTreeMeta* d_meta,
     float* qkv_out, int M, int C
-);
-int qd_gdn_recurrent_step_tree(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const float* qkv, const float* alpha_raw, const float* beta_raw, const float* gate_in,
-    const float* ssm_a, const float* ssm_dt_bias, const float* ssm_norm_w,
-    float* ssm_state, QdSlotPtrs16 ssm_snaps,
-    const QdTreeMeta* d_meta,
-    float* out, int M, int num_heads, int head_dim, int qk_groups, float eps
 );
 int qd_qsa_tree_attn(
     QdRuntimeHandle* rt, int gpu_slot,
@@ -1045,11 +984,6 @@ int qd_argmax_top2_lse_batch_readback(
 );
 
 // v10.0 Pass #21: BF16->Q4_0_SOA MTP Dense Quantizer, FP16 GDN Rollback Snapshots, & Graphed TreeWY Helpers!
-int qd_bf16_to_q4_0_soa(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const void* src_bf16_gpu, void* dst_q4_0_soa_gpu,
-    int N, int K
-);
 int qd_q8_0_soa_to_q4_0_soa(
     QdRuntimeHandle* rt, int gpu_slot,
     const void* src_q8_0_soa_gpu, void* dst_q4_0_soa_gpu,
@@ -1097,24 +1031,6 @@ int qd_linear_q4_0_soa_strided(
 );
 
 // v12.0: 0-ULP Mathematically Certified Q4_0_SOA -> Q6_K_SOA Target LM Head (CUDA-Graph Safe!)
-int qd_build_cert_q4_from_q6k_soa(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const void* src_q6k_soa_gpu,
-    void* dst_q4_0_soa_gpu,
-    float* dst_r_norm_gpu,
-    int V, int K
-);
-int qd_cert_lmhead_argmax_q4_q6k_soa(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const void* w_q4_soa_gpu,
-    const float* row_r_norm_gpu,
-    const void* w_q6k_soa_gpu,
-    const float* x_gpu,
-    int M, int V, int K
-);
-int qd_cert_lmhead_read_surv_counts(
-    QdRuntimeHandle* rt, int gpu_slot, int M, int32_t* out_counts_host
-);
 
 // =========================================================================
 // v13.0: 100% Original Volta (sm_70) Hy4.1-flash (`hy_v4_flash`) + DFly2.1 Kernels
@@ -1530,11 +1446,6 @@ int qd_shexp_mt_gate_up_silu_iq4xs_q4k(
 );
 
 // 2. Load-time F32 -> 128-bit Q8_0_SOA GPU converter (Router ffn_gate_inp.weight -> Volta __dp4a!)
-int qd_f32_to_q8_0_soa(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const float* src_f32_gpu, void* dst_soa_gpu,
-    int N, int K
-);
 
 // 3. GPU-Side Top-64 Exact-Full-V-LSE Stateless Gumbel-Max Batch Sampler (80 B PCIe readback, CUDA-Graph safe!)
 typedef struct QdSampleMeta {

@@ -8,11 +8,11 @@
 
 **Volta は終わらない。Dual Tesla V100-32GB 向けにゼロから構築した Pure Rust（外部クレートゼロ）＋ ネイティブ `sm_70` CUDA 推論エンジン**
 
-*C4 並列 319.9 tok/s · C1 JSON 235.3 / コード 155.5 / 散文 134.5 tok/s · 1M コンテキスト · 100.0% Hot MoE · Full-HD OCR · 811 / 811 Zero-Spill SASS*
+*C4 並列 321.7 tok/s · C1 JSON 241.4 / コード 174.9 / 散文 134.5 tok/s · Agent 46.9 ms · 1M コンテキスト · 793 / 793 Zero-Spill SASS*
 
 <p>
   <a href="https://github.com/ZackO2o/QiangDong-V100/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/Release-v1.0.0-F5B700?style=for-the-badge&logo=github" alt="Release v1.0.0"/></a>
-  <img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20(811%2F811%200--Spill)-00E5FF?style=for-the-badge&logo=nvidia&logoColor=000" alt="Volta sm_70"/>
+  <img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20(793%2F793%200--Spill)-00E5FF?style=for-the-badge&logo=nvidia&logoColor=000" alt="Volta sm_70"/>
   <img src="https://img.shields.io/badge/Rust-Zero%20External%20Crates-F97316?style=for-the-badge&logo=rust&logoColor=fff" alt="Pure Rust"/>
   <img src="https://img.shields.io/badge/Context-512K%20%2F%201M%20Native-10B981?style=for-the-badge" alt="512K / 1M Context"/>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-A855F7?style=for-the-badge" alt="MIT + NO CLAUDE License"/></a>
@@ -33,7 +33,7 @@
 >
 > **私たちはその常識を覆すため、ベアメタルから専用推論エンジンを完全新規開発しました。**
 >
-> **QiangDong-V100 `v1.0.0`** は、旧世代 Dual-Socket X99 サーバー上の **2 枚の Tesla V100 PCIe 32GB** を、**`Swift-1.5-Qwen3.8-Flash-Next` ＋ `Hy4.1` のデュアルアーキテクチャ対応プロダクション推論ノード**へと変貌させます。4 並列最大 **`319.9 tok/s`（`80.0 tok/s/user`）**、単一ストリーム **JSON `235.3` / コード `155.5` / 散文 `134.5 tok/s`**、Agent 2.5K 新規セッション TTFT **`49.5 ms`**、**1,048,576（1M）コンテキスト**＆**1920×1080 Full-HD OCR** を実現。Rust 外部クレート **ゼロ**、本番 QA **`56 / 56` 完全合格**、そして **全 `811 / 811` Volta `sm_70` カーネルが `0 bytes stack / 0 bytes register spill` 監査を完全通過**しています。
+> **QiangDong-V100 `v1.0.0`** は、旧世代 Dual-Socket X99 サーバー上の **2 枚の Tesla V100 PCIe 32GB** を、**軽量・デュアルアーキテクチャ（`Swift-1.5-Qwen3.8-Flash-Next` ＋ `Hy4.1`）対応プロダクション推論ノード**へと変貌させます。4 並列最大 **`321.7 tok/s`（`80.4 tok/s/user`）**、単一ストリーム **JSON `241.4` / コード `174.9` / 散文 `134.5 tok/s`**、Agent 2.5K 新規セッション TTFT **`46.9 ms`**、**1,048,576（1M）コンテキスト**＆**1920×1080 Full-HD OCR** を実現。Rust 外部クレート＆死コード **ゼロ**、50 リクエスト連続負荷テスト **VRAM リーク 0**、そして **全 `793 / 793` Volta `sm_70` カーネルが `0 bytes stack / 0 bytes register spill` 監査を完全通過**しています。
 
 ---
 
@@ -41,13 +41,13 @@
 
 | 主要指標 | 実機検証結果 (`2× V100 PCIe 32GB`) | コア技術 |
 | :--- | :--- | :--- |
-| **Qwen3.8-Flash 4 並列 (C4)** | **`319.9 tok/s`**（`80.0 tok/s/user`）· **`308.3 tok/s`**（`T=0.6`, `TVD=0`） | 4-Token 共有エキスパート重複排除 (`base+=4`) ＋ 12 ノード `TreeWY` |
-| **Qwen3.8-Flash 単一ストリーム (C1)** | **散文 `134.5`** · **コード `155.5`** · **JSON `235.3 tok/s`** | 12 ノード `TreeWY` (`K=11`, 追加 VRAM 0) ＋ 512T 融合 GR+`Q8_1` |
+| **Qwen3.8-Flash 4 並列 (C4)** | **`321.7 tok/s`**（`80.4 tok/s/user`）· **`310.8 tok/s`**（50 回負荷後） | 4-Token 共有エキスパート重複排除 (`base+=4`) ＋ 12 ノード `TreeWY` |
+| **Qwen3.8-Flash 単一ストリーム (C1)** | **散文 `134.5`** · **コード `174.9`** · **JSON `241.4 tok/s`** | 12 ノード `TreeWY` (`K=11`, 追加 VRAM 0) ＋ 512T 融合 GR+`Q8_1` |
 | **Qwen3.8-Flash 視覚 ＆ `>8K` 長文** | **視覚 `150.9 tok/s`** · **`14.3K` 長文 `140.1 tok/s`**（Warm **`45.0 ms`**） | Qwen3-VL ＋ HMMA.884 FA2 (`M>=16`) ＋ 単一項目 LRU グラフ |
-| **Zero-PCIe VRAM L1 Prefix 再利用** | **Agent `2.5K # Tools` `49.5 ms`** (`31.7×`) · **`32K` Turn-2 `200.2 ms`** (`66.9×`) | 2 スロット VRAM L1 ＋ `62%` 非対称 Dual-GPU 分割 (`99.4%` 重複) |
-| **Qwen3.8-Flash Prefill ＋ NIAH** | **`16K`: `2,723.6 tok/s`** · **`64K`: `2,200.0 tok/s`** (NIAH PASS) | 専用 `prefill_graphs` ＋ ネイティブ 512K YaRN GDN+QSA |
+| **Zero-PCIe VRAM L1 Prefix 再利用** | **Agent `2.5K # Tools` `46.9 ms`** (`40.5×`) · **`32K` Turn-2 `200.2 ms`** (`66.9×`) | 2 スロット VRAM L1 ＋ `62%` 非対称 Dual-GPU 分割 (`99.4%` 重複) |
+| **Qwen3.8-Flash Prefill ＋ NIAH** | **`16K`: `2,725.9 tok/s`** · **`64K`: `2,200.0 tok/s`** (NIAH PASS) | 専用 `prefill_graphs` ＋ ネイティブ 512K YaRN GDN+QSA |
 | **Hy4.1 1M コンテキスト ＆ Full-HD OCR** | **`1,048,576` (1M) `100.0%` Hot MoE** · **`1920×1080` 完全一致 OCR** | `34 B/tok` プール Indexer ＋ `8.45 GB` Host-RAM KV ＋ `O(1)` Flash-MHA |
-| **Volta `sm_70` カーネル品質 ＆ QA** | **`811 / 811` `0 B Stack / 0 B Spill`** · 単体 **`25/25`** · 本番 QA **`56/56`** | 独自 CUDA 12.4 ＋ Pure Rust（警告 `0`、死コードゼロ） |
+| **Volta `sm_70` カーネル品質 ＆ 長時間負荷** | **`793 / 793` `0 B Stack / 0 B Spill`** · 単体 **`25/25`** · **50 回負荷 0 リーク** | 独自 CUDA 12.4 ＋ Pure Rust（警告 `0`、死コードゼロ） |
 | **API 互換性** | **OpenAI `/v1/chat/completions` ＋ Anthropic `/v1/messages`** | SSE ストリーミング、Tool Calling、`/tokenize`、画像 Base64/URL |
 
 ---
@@ -63,11 +63,11 @@
 | ワークロード | 並列 | TTFT / 速度向上 | 実測スループット | 備考 |
 | :--- | :---: | ---: | ---: | :--- |
 | **散文生成（`T=0.0` / `T=0.6`, `TVD=0`）** | `C1` | — | **`134.3`** / **`134.5 tok/s`** | 12 ノード `TreeWY` 厳密無損失 |
-| **コード生成 / 構造化 JSON（`T=0.0` / `0.6`）** | `C1` | — | **`155.5`** / **`235.3 tok/s`** | 追加 VRAM ゼロ（`K=11`） |
-| **4 並列同時実行（`4×256`, `T=0.0` / `T=0.6`）** | `C4` | — | **`319.9`** / **`308.3 tok/s`** | **`80.0 tok/s/user`**、4-Token MoE 重複排除 |
+| **コード生成 / 構造化 JSON（標準 OAI / `T=0`）** | `C1` | — | **`174.9`** / **`241.4 tok/s`** | 追加 VRAM ゼロ（`K=11`） |
+| **4 並列同時実行（`4×256`, 標準 / 50 回負荷後）** | `C4` | — | **`321.7`** / **`310.8 tok/s`** | **`80.4 tok/s/user`**、4-Token MoE 重複排除 |
 | **Qwen3-VL 視覚 / `14.3K` 長文デコード** | `C1` | Warm **`45.0 ms`** | **`150.9`** / **`140.1 tok/s`** | HMMA.884 FA2 (`M>=16`) |
-| **Agent `2.5K # Tools` / `32K` 継続ターン** | `C1` | **`49.5 ms`** / **`200.2 ms`** | **`31.7×`** / **`66.9×` 高速化** | Zero-PCIe VRAM L1 (`vram_l1_slots=2`) |
-| **16K / 64K Cold Prefill ＋ NIAH 検証** | `C1` | — | **`2,723.6`** / **`2,200.0 tok/s`** | 16K・64K ともに NIAH 100% PASS |
+| **Agent `2.5K # Tools` / `32K` 継続ターン** | `C1` | **`46.9 ms`** / **`200.2 ms`** | **`40.5×`** / **`66.9×` 高速化** | Zero-PCIe VRAM L1 (`vram_l1_slots=2`) |
+| **16K / 64K Cold Prefill ＋ NIAH 検証** | `C1` | — | **`2,725.9`** / **`2,200.0 tok/s`** | 16K・64K ともに NIAH 100% PASS |
 
 ### 2. `Hy4.1-flash-Unbound` 実測データ（`1M Context + Full-HD OCR`）
 
@@ -129,7 +129,7 @@
 git clone https://github.com/ZackO2o/QiangDong-V100.git
 cd QiangDong-V100
 
-# 1. 原生 sm_70 CUDA (811/811 0-Spill 監査) + Pure Rust ビルド & 25/25 テスト
+# 1. 原生 sm_70 CUDA (793/793 0-Spill 監査) + Pure Rust ビルド & 25/25 テスト
 RUSTFLAGS='-D warnings' bash scripts/build_v100.sh
 
 # 2A. フラッグシップ Qwen3.8-Flash（4 並列 × 512K YaRN + Qwen3-VL + 12 ノード TreeWY）

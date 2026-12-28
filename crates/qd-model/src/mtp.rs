@@ -265,29 +265,6 @@ impl MtpDrafter {
             Ok(MtpTensor { ptr, dtype: info.dtype })
         };
 
-        // v10.0 Pass #21: Opt-in Q4_0_SOA for MTP dense projections (default OFF: Q8_0_SOA preserves +2.5% MTP acceptance -> +9 tok/s!)
-        let use_dense_q4 = std::env::var("QD_MTP_DENSE_Q4").map(|v| v == "1").unwrap_or(false);
-        let upload_as_q4_or_q8_soa = |name: &str| -> Result<MtpTensor> {
-            if !use_dense_q4 {
-                return upload_as_q8_soa(name);
-            }
-            let info = archive.tensor_info(name).ok_or_else(|| QdError::Format(format!("MTP missing {}", name)))?;
-            let raw = archive.tensor_bytes(name)?;
-            let k = info.dims[0] as usize;
-            let n = info.dims[1] as usize;
-            if info.dtype == TensorDType::BF16 && k % 32 == 0 {
-                let tmp_bf16 = rt.malloc_gpu(gpu_slot, raw.len())?;
-                rt.upload_bytes(gpu_slot, tmp_bf16, raw, false)?;
-                let soa_bytes = (n * (k / 2)) + (n * (k / 32) * 2);
-                let dst_soa = rt.malloc_gpu(gpu_slot, soa_bytes)?;
-                rt.bf16_to_q4_0_soa(gpu_slot, tmp_bf16, dst_soa, n, k)?;
-                rt.sync_gpu(gpu_slot)?;
-                rt.free_gpu(gpu_slot, tmp_bf16);
-                return Ok(MtpTensor { ptr: dst_soa, dtype: TensorDType::Q4_0Soa });
-            }
-            upload_as_q8_soa(name)
-        };
-
         let pre_fc_norm_emb = upload_norm_plus1("mtp.pre_fc_norm_embedding.weight")?;
         let pre_fc_norm_hid = upload_norm_plus1("mtp.pre_fc_norm_hidden.weight")?;
         let hc_attn_norm = upload_norm_plus1("mtp.layers.0.attn_hyper_connection.hc_norm.weight")?;
@@ -296,15 +273,15 @@ impl MtpDrafter {
         let q_norm = upload_norm_plus1("mtp.layers.0.self_attn.q_norm.weight")?;
         let k_norm = upload_norm_plus1("mtp.layers.0.self_attn.k_norm.weight")?;
 
-        let fc_embedding = upload_as_q4_or_q8_soa("mtp.fc_embedding.weight")?;
-        let fc_hidden = upload_as_q4_or_q8_soa("mtp.fc_hidden.weight")?;
+        let fc_embedding = upload_as_q8_soa("mtp.fc_embedding.weight")?;
+        let fc_hidden = upload_as_q8_soa("mtp.fc_hidden.weight")?;
         let hc_attn_down = upload_as_q8_soa("mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight")?;
         let hc_attn_up = upload_as_q8_soa("mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight")?;
         let hc_attn_inject = upload_as_f32("mtp.layers.0.attn_hyper_connection.block_inject_weight.weight")?;
-        let q_proj = upload_as_q4_or_q8_soa("mtp.layers.0.self_attn.q_proj.weight")?;
+        let q_proj = upload_as_q8_soa("mtp.layers.0.self_attn.q_proj.weight")?;
         let k_proj = upload_as_q8_soa("mtp.layers.0.self_attn.k_proj.weight")?;
         let v_proj = upload_as_q8_soa("mtp.layers.0.self_attn.v_proj.weight")?;
-        let o_proj = upload_as_q4_or_q8_soa("mtp.layers.0.self_attn.o_proj.weight")?;
+        let o_proj = upload_as_q8_soa("mtp.layers.0.self_attn.o_proj.weight")?;
         let hc_mlp_down = upload_as_q8_soa("mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight")?;
         let hc_mlp_up = upload_as_q8_soa("mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight")?;
         let hc_mlp_inject = upload_as_f32("mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight")?;
@@ -315,7 +292,7 @@ impl MtpDrafter {
         let shexp_gate_inp = upload_as_f32("mtp.layers.0.mlp.shared_expert_gate.weight")?;
         let shexp_gate = upload_as_q8_soa("mtp.layers.0.mlp.shared_expert.gate_proj.weight")?;
         let shexp_up = upload_as_q8_soa("mtp.layers.0.mlp.shared_expert.up_proj.weight")?;
-        let shexp_down = upload_as_q4_or_q8_soa("mtp.layers.0.mlp.shared_expert.down_proj.weight")?;
+        let shexp_down = upload_as_q8_soa("mtp.layers.0.mlp.shared_expert.down_proj.weight")?;
 
         // Upload ALL 512 Q2_0 routed experts (675 MiB total, 100% resident!) + GPU pointer tables for ZERO-SYNC MoE!
         let gu_raw = archive.tensor_bytes("mtp.layers.0.mlp.experts.gate_up_proj")?;
@@ -354,27 +331,19 @@ impl MtpDrafter {
         if let Some(vp) = draft_vocab_path {
             if vp.is_file() {
                 let raw_v = std::fs::read(vp)?;
-                let frspec_on = std::env::var("QD_MTP_FRSPEC").map(|v| v == "1").unwrap_or(false);
-                let en_max: u32  = std::env::var("QD_MTP_EN_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(32768);
-                let mid_max: u32 = std::env::var("QD_MTP_MID_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(65536);
-                let cjk_max: u32 = std::env::var("QD_MTP_CJK_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(122880);
                 draft_vocab.reserve(raw_v.len() / 4);
                 for ch in raw_v.chunks_exact(4) {
                     let id = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
                     if (id as usize) < cfg.vocab_size {
-                        if !frspec_on || id < en_max || (id >= 32768 && id < mid_max) || (id >= 98304 && id < cjk_max) || id >= 247800 {
-                            draft_vocab.push(id);
-                        }
+                        draft_vocab.push(id);
                     }
                 }
             }
         }
-        let latin_fast_enabled = std::env::var("QD_MTP_LATIN_FAST").map(|v| v != "0").unwrap_or(true);
-        let force_q6k_head = std::env::var("QD_MTP_HEAD_Q6K").map(|v| v == "1").unwrap_or(false);
-        let want_tp2_head = max_slots == 1 && gpu_slot == 0 && rt.gpu_ids.len() >= 2
-            && std::env::var("QD_MTP_TP2_HEAD").map(|v| v != "0").unwrap_or(true);
+        let latin_fast_enabled = true;
+        let want_tp2_head = max_slots == 1 && gpu_slot == 0 && rt.gpu_ids.len() >= 2;
         let (draft_head_ptr, draft_head_ptr_g1, draft_head_v0, draft_head_v1, draft_head_v0_latin, draft_head_v1_latin, draft_head_v0_cjk, draft_head_v1_cjk, d_hidden_g1, d_logits_g1, draft_head_dtype, vocab_subset_len, owns_draft_head) =
-        if !draft_vocab.is_empty() && (target_head_dtype == TensorDType::Q6K || target_head_dtype == TensorDType::Q6KSoa) && !force_q6k_head && h % 256 == 0 {
+        if !draft_vocab.is_empty() && (target_head_dtype == TensorDType::Q6K || target_head_dtype == TensorDType::Q6KSoa) && h % 256 == 0 {
             let n_sub = draft_vocab.len();
             let row_bytes = TensorDType::Q4_0Soa.row_bytes(h);
             if want_tp2_head && n_sub >= 1024 {
@@ -1894,11 +1863,12 @@ impl MtpDrafter {
         }
 
         // Empirically calibrated 12-Node TreeWY Renewal-Rate Parameters on Dual-V100 (+2.40ms/node, TVD = 0):
-        let fork_p1: f32 = std::env::var("QD_TREE_FORK_P1").ok().and_then(|s| s.parse().ok()).unwrap_or(0.65);
-        let fork_p2: f32 = std::env::var("QD_TREE_FORK_P2").ok().and_then(|s| s.parse().ok()).unwrap_or(0.26);
-        let keep_p: f32  = std::env::var("QD_TREE_KEEP_P").ok().and_then(|s| s.parse().ok()).unwrap_or(0.32);
-        let cont_p: f32  = std::env::var("QD_TREE_CONT_P").ok().and_then(|s| s.parse().ok()).unwrap_or(0.42);
-        let max_rounds: usize = std::env::var("QD_TREE_MAX_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(9);
+        const FORK_P1: f32 = 0.65;
+        const FORK_P2: f32 = 0.26;
+        const KEEP_P: f32  = 0.32;
+        const CONT_P: f32  = 0.42;
+        const MAX_ROUNDS: usize = 9;
+        let (fork_p1, fork_p2, keep_p, cont_p, max_rounds) = (FORK_P1, FORK_P2, KEEP_P, CONT_P, MAX_ROUNDS);
 
         let mut band = self.tok_band_lut.get(anchor_tok as usize).copied().unwrap_or(2);
         let h = cfg.embedding_length;
@@ -1938,18 +1908,17 @@ impl MtpDrafter {
         }
 
         // Dual-V100 Measured 12-Node TreeWY Renewal-Rate Cost Model (T(1)=15.2ms, +2.40ms/node -> 0.165, +0.48ms/round -> 0.032):
-        let dual_conf_on = std::env::var("QD_DUAL_CONF").map(|v| v != "0").unwrap_or(true);
+        let dual_conf_on = true;
         let gate = DualConfTreeGate {
-            node_cost: std::env::var("QD_TREE_NODE_COST").ok().and_then(|s| s.parse().ok()).unwrap_or(0.165),
-            round_cost: std::env::var("QD_TREE_ROUND_COST").ok().and_then(|s| s.parse().ok()).unwrap_or(0.032),
+            node_cost: 0.165,
+            round_cost: 0.032,
             expected_child_p: 0.78,
         };
         let mut expected_toks = 1.0f32;
         for i in 1..tree.tokens.len() {
             expected_toks += cum_p[i];
         }
-        let default_spine_p = if band == 0 { 0.48f32 } else { 0.60f32 };
-        let spine_p: f32 = std::env::var("QD_TREE_SPINE_P").ok().and_then(|s| s.parse().ok()).unwrap_or(default_spine_p);
+        let spine_p: f32 = if band == 0 { 0.48 } else { 0.60 };
         let max_spine_rounds = max_rounds + 2;
         for round in 1..max_spine_rounds {
             if tree.tokens.len() >= max_nodes {
