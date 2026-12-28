@@ -430,31 +430,6 @@ int qd_mirror_small_finish(QdRuntimeHandle* rt, float* dst_gpu1, float* x_host_o
     return (int)cudaGetLastError();
 }
 
-// v8.0 Zero-Stall TopK Relay (GPU 0 -> GPU 1 via dma_streams[0] WHILE GPU 0 compute_stream runs MoE!)
-int qd_relay_topk_g0_to_g1(
-    QdRuntimeHandle* rt,
-    const int32_t* ids_g0, const float* w_g0,
-    int32_t* ids_g1, float* w_g1,
-    int count
-) {
-    if (!rt || rt->num_gpus < 2 || count <= 0) return 0;
-    size_t bytes = (size_t)count * sizeof(float);
-    // Stage into tail of h_tp2_stage0 (+1 MiB offset, disjoint from mirror d_hidden!)
-    uint8_t* pin_ids = ((uint8_t*)rt->h_tp2_stage0) + 1024 * 1024;
-    uint8_t* pin_w   = pin_ids + 4096;
-    cudaSetDevice(rt->gpu_ids[0]);
-    cudaEventRecord(rt->comp_done[0][1], rt->compute_streams[0]);
-    cudaStreamWaitEvent(rt->dma_streams[0], rt->comp_done[0][1], 0);
-    cudaMemcpyAsync(pin_ids, ids_g0, bytes, cudaMemcpyDeviceToHost, rt->dma_streams[0]);
-    cudaMemcpyAsync(pin_w,   w_g0,   bytes, cudaMemcpyDeviceToHost, rt->dma_streams[0]);
-    cudaEventRecord(rt->dma_done[0][1], rt->dma_streams[0]);
-    cudaEventSynchronize(rt->dma_done[0][1]);
-    cudaSetDevice(rt->gpu_ids[1]);
-    cudaMemcpyAsync(ids_g1, pin_ids, bytes, cudaMemcpyHostToDevice, rt->compute_streams[1]);
-    cudaMemcpyAsync(w_g1,   pin_w,   bytes, cudaMemcpyHostToDevice, rt->compute_streams[1]);
-    return (int)cudaGetLastError();
-}
-
 // v10.0 Pass #20: ZERO-CPU-SYNC Zero-Copy Compact FP16 Cross-GPU Relay (2x less PCIe + 0 H2D DMA!)
 // GPU 0 dma_streams[0] packs d_hidden (FP32->FP16) directly into mapped pinned h_tp2_stage0 (36 KB vs 72 KB;
 // FP16 has 11-bit mantissa vs Q8_1's 7-bit mantissa -> lossless for GPU 1's Q8_1 MoE!) and GPU 1 unpacks directly!

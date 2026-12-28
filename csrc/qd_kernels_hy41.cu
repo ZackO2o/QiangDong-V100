@@ -627,63 +627,6 @@ qd_hy41_hc_init_kernel(const float* __restrict__ embd, float* __restrict__ h4, i
 }
 
 __global__ void __launch_bounds__(256)
-qd_hy41_hc_pre_reduce_kernel(
-    const float* __restrict__ h4,
-    const float* __restrict__ mixes,
-    const float* __restrict__ hc_scale,
-    const float* __restrict__ hc_base,
-    float* __restrict__ cur_out,
-    float* __restrict__ post_out,
-    int M, int hc, int H, float hc_eps, float hc_mag
-) {
-    int m = blockIdx.y;
-    int d = blockIdx.x * 256 + threadIdx.x;
-    if (m >= M || d >= H) return;
-
-    float s_pre  = __ldg(&hc_scale[0]);
-    float s_post = __ldg(&hc_scale[1]);
-    const float* mm = mixes + (size_t)m * (2 * hc);
-    const float* hm = h4 + (size_t)m * hc * H;
-
-    float acc = 0.0f;
-    #pragma unroll 4
-    for (int i = 0; i < 4; ++i) {
-        if (i < hc) {
-            float w_pre = hy41_sigmoid(__ldg(&mm[i]) * s_pre + __ldg(&hc_base[i])) + hc_eps;
-            acc = fmaf(__ldg(&hm[(size_t)i * H + d]), w_pre, acc);
-        }
-    }
-    cur_out[(size_t)m * H + d] = acc;
-
-    if (blockIdx.x == 0 && threadIdx.x < hc) {
-        int i = threadIdx.x;
-        float w_post = hy41_sigmoid(__ldg(&mm[hc + i]) * s_post + __ldg(&hc_base[hc + i])) * hc_mag + hc_eps;
-        post_out[(size_t)m * hc + i] = w_post;
-    }
-}
-
-__global__ void __launch_bounds__(256)
-qd_hy41_hc_post_add_kernel(
-    float* __restrict__ h4,
-    const float* __restrict__ sub_out,
-    const float* __restrict__ post,
-    int M, int hc, int H
-) {
-    int m = blockIdx.y;
-    int d = blockIdx.x * 256 + threadIdx.x;
-    if (m >= M || d >= H) return;
-    float sx = __ldg(&sub_out[(size_t)m * H + d]);
-    float* hm = h4 + (size_t)m * hc * H;
-    const float* pm = post + (size_t)m * hc;
-    #pragma unroll 4
-    for (int i = 0; i < 4; ++i) {
-        if (i < hc) {
-            hm[(size_t)i * H + d] = fmaf(sx, __ldg(&pm[i]), hm[(size_t)i * H + d]);
-        }
-    }
-}
-
-__global__ void __launch_bounds__(256)
 qd_hy41_hc_head_reduce_kernel(
     const float* __restrict__ h4,
     const float* __restrict__ mixes,
@@ -1770,179 +1713,6 @@ qd_hy41_sigmoid_mul_kernel(float* __restrict__ attn, const float* __restrict__ g
 // =========================================================================
 // PART 5: DSA 4-Way K-Pool Lightning Indexer (activates cleanly when pos >= top_k)
 // =========================================================================
-
-__global__ void __launch_bounds__(256)
-qd_hy41_indexer_write_fp16_kernel(
-    const float* __restrict__ iv,
-    const float* __restrict__ ig,
-    half* __restrict__ lid_cache_fp16,
-    const int32_t* __restrict__ pos_gpu,
-    int M, int idx_dim
-) {
-    int m = blockIdx.x;
-    int tid = threadIdx.x;
-    if (m >= M) return;
-    int q8_lid = idx_dim < 0;
-    int dim = q8_lid ? -idx_dim : idx_dim;
-    int pos = __ldg(&pos_gpu[m]);
-    if (q8_lid) {
-        uint8_t* dst = reinterpret_cast<uint8_t*>(lid_cache_fp16) + (size_t)pos * QD_HY41_LID_Q8_ROW_BYTES;
-        hy41_write_lid_row_q8(iv + (size_t)m * dim, ig + (size_t)m * dim, dst, tid, dim);
-        return;
-    }
-    half* dst = lid_cache_fp16 + (size_t)pos * (2 * dim);
-    if (tid < dim) {
-        dst[tid]       = __float2half(__ldg(&iv[(size_t)m * dim + tid]));
-        dst[dim + tid] = __float2half(__ldg(&ig[(size_t)m * dim + tid]));
-    }
-}
-
-// Exact 4-way gated pool compressor + Lightning Indexer score per pool (1 block = 128 threads per pool!)
-__global__ void __launch_bounds__(128)
-qd_hy41_indexer_score_pools_kernel(
-    const float* __restrict__ iq_rot,       // [M, idx_heads, idx_dim] (rotated)
-    const float* __restrict__ iweights,     // [M, idx_heads]
-    const half*  __restrict__ lid_cache,    // [total_kv, 2 * idx_dim]
-    const float* __restrict__ kpool_ape,    // [kpool, idx_dim]
-    const float* __restrict__ comp_norm_w,  // [idx_dim]
-    const int32_t* __restrict__ pos_gpu,    // [M]
-    float* __restrict__ pool_scores,        // [M, n_pools]
-    int M, int total_kv, int n_pools, int idx_heads, int idx_dim, int rot, int kpool,
-    float rms_eps, float freq_base
-) {
-    int p = blockIdx.x;
-    int tid = threadIdx.x;
-    int q8_lid = idx_dim < 0;
-    int dim = q8_lid ? -idx_dim : idx_dim;
-    if (p >= n_pools || tid >= dim) return;
-
-    int start_pos = p * kpool;
-    // Softmax over kpool (4) members per channel `tid`
-    float g0 = -1e30f, g1 = -1e30f, g2 = -1e30f, g3 = -1e30f;
-    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-    int grp = tid >> 5;
-    if (start_pos + 0 < total_kv) {
-        if (q8_lid) {
-            const uint8_t* row = reinterpret_cast<const uint8_t*>(lid_cache) + (size_t)(start_pos + 0) * QD_HY41_LID_Q8_ROW_BYTES;
-            float sv = __half2float(__ldg(reinterpret_cast<const half*>(row + 2 * dim) + grp));
-            float sg = __half2float(__ldg(reinterpret_cast<const half*>(row + 2 * dim + (dim >> 5) * 2) + grp));
-            v0 = (float)__ldg(reinterpret_cast<const int8_t*>(row) + tid) * sv;
-            g0 = (float)__ldg(reinterpret_cast<const int8_t*>(row + dim) + tid) * sg + __ldg(&kpool_ape[0 * dim + tid]);
-        } else {
-            const half* row = lid_cache + (size_t)(start_pos + 0) * (2 * dim);
-            v0 = __half2float(__ldg(&row[tid]));
-            g0 = __half2float(__ldg(&row[dim + tid])) + __ldg(&kpool_ape[0 * dim + tid]);
-        }
-    }
-    if (start_pos + 1 < total_kv) {
-        if (q8_lid) {
-            const uint8_t* row = reinterpret_cast<const uint8_t*>(lid_cache) + (size_t)(start_pos + 1) * QD_HY41_LID_Q8_ROW_BYTES;
-            float sv = __half2float(__ldg(reinterpret_cast<const half*>(row + 2 * dim) + grp));
-            float sg = __half2float(__ldg(reinterpret_cast<const half*>(row + 2 * dim + (dim >> 5) * 2) + grp));
-            v1 = (float)__ldg(reinterpret_cast<const int8_t*>(row) + tid) * sv;
-            g1 = (float)__ldg(reinterpret_cast<const int8_t*>(row + dim) + tid) * sg + __ldg(&kpool_ape[1 * dim + tid]);
-        } else {
-            const half* row = lid_cache + (size_t)(start_pos + 1) * (2 * dim);
-            v1 = __half2float(__ldg(&row[tid]));
-            g1 = __half2float(__ldg(&row[dim + tid])) + __ldg(&kpool_ape[1 * dim + tid]);
-        }
-    }
-    if (start_pos + 2 < total_kv) {
-        if (q8_lid) {
-            const uint8_t* row = reinterpret_cast<const uint8_t*>(lid_cache) + (size_t)(start_pos + 2) * QD_HY41_LID_Q8_ROW_BYTES;
-            float sv = __half2float(__ldg(reinterpret_cast<const half*>(row + 2 * dim) + grp));
-            float sg = __half2float(__ldg(reinterpret_cast<const half*>(row + 2 * dim + (dim >> 5) * 2) + grp));
-            v2 = (float)__ldg(reinterpret_cast<const int8_t*>(row) + tid) * sv;
-            g2 = (float)__ldg(reinterpret_cast<const int8_t*>(row + dim) + tid) * sg + __ldg(&kpool_ape[2 * dim + tid]);
-        } else {
-            const half* row = lid_cache + (size_t)(start_pos + 2) * (2 * dim);
-            v2 = __half2float(__ldg(&row[tid]));
-            g2 = __half2float(__ldg(&row[dim + tid])) + __ldg(&kpool_ape[2 * dim + tid]);
-        }
-    }
-    if (start_pos + 3 < total_kv) {
-        if (q8_lid) {
-            const uint8_t* row = reinterpret_cast<const uint8_t*>(lid_cache) + (size_t)(start_pos + 3) * QD_HY41_LID_Q8_ROW_BYTES;
-            float sv = __half2float(__ldg(reinterpret_cast<const half*>(row + 2 * dim) + grp));
-            float sg = __half2float(__ldg(reinterpret_cast<const half*>(row + 2 * dim + (dim >> 5) * 2) + grp));
-            v3 = (float)__ldg(reinterpret_cast<const int8_t*>(row) + tid) * sv;
-            g3 = (float)__ldg(reinterpret_cast<const int8_t*>(row + dim) + tid) * sg + __ldg(&kpool_ape[3 * dim + tid]);
-        } else {
-            const half* row = lid_cache + (size_t)(start_pos + 3) * (2 * dim);
-            v3 = __half2float(__ldg(&row[tid]));
-            g3 = __half2float(__ldg(&row[dim + tid])) + __ldg(&kpool_ape[3 * dim + tid]);
-        }
-    }
-    float gm = fmaxf(fmaxf(g0, g1), fmaxf(g2, g3));
-    float e0 = __expf(g0 - gm), e1 = __expf(g1 - gm), e2 = __expf(g2 - gm), e3 = __expf(g3 - gm);
-    float inv_e = 1.0f / (e0 + e1 + e2 + e3 + 1e-20f);
-    float pooled = (e0 * v0 + e1 * v1 + e2 * v2 + e3 * v3) * inv_e;
-
-    // RMSNorm across dim (128 threads = 4 warps)
-    __shared__ float s_w[4];
-    __shared__ float s_pk[128];
-    int wid = tid >> 5, lane = tid & 31;
-    float ss = qd_warp_sum(pooled * pooled);
-    if (lane == 0) s_w[wid] = ss;
-    __syncthreads();
-    if (wid == 0) {
-        float t = (lane < 4) ? s_w[lane] : 0.0f;
-        t = qd_warp_sum(t);
-        if (lane == 0) s_w[0] = rsqrtf(t / (float)dim + rms_eps);
-    }
-    __syncthreads();
-    s_pk[tid] = pooled * s_w[0] * __ldg(&comp_norm_w[tid]);
-    __syncthreads();
-
-    // Rotate trailing `rot` (64) dims at `start_pos` (interleaved -> NeoX)
-    int nope = dim - rot;
-    int half_r = rot >> 1;
-    float pk_final;
-    if (tid < nope) {
-        pk_final = s_pk[tid];
-    } else {
-        int rt = tid - nope;
-        int pair_i = (rt < half_r) ? rt : (rt - half_r);
-        float inv_freq = powf(freq_base, -2.0f * (float)pair_i / (float)rot);
-        float ang = (float)start_pos * inv_freq;
-        float c, s;
-        __sincosf(ang, &s, &c);
-        float x0 = s_pk[nope + 2 * pair_i];
-        float x1 = s_pk[nope + 2 * pair_i + 1];
-        pk_final = (rt < half_r) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
-    }
-    s_pk[tid] = pk_final;
-    __syncthreads();
-
-    // Lightning Indexer score for every query m in 0..M-1: sum_h w[m,h] * ReLU(dot(iq[m,h], pk))
-    float w_scale = rsqrtf((float)(dim * idx_heads));
-    for (int m = 0; m < M; ++m) {
-        int pos = __ldg(&pos_gpu[m]);
-        int own_pool = pos / kpool;
-        if (p >= own_pool) {
-            if (tid == 0) pool_scores[(size_t)m * n_pools + p] = -1e30f;
-            continue;
-        }
-        float total_sc = 0.0f;
-        for (int h = 0; h < idx_heads; ++h) {
-            float qv = __ldg(&iq_rot[((size_t)m * idx_heads + h) * dim + tid]);
-            float d_part = qd_warp_sum(qv * pk_final);
-            if (lane == 0) s_w[wid] = d_part;
-            __syncthreads();
-            if (wid == 0) {
-                float t = (lane < 4) ? s_w[lane] : 0.0f;
-                t = qd_warp_sum(t);
-                if (lane == 0) s_w[0] = fmaxf(t, 0.0f);
-            }
-            __syncthreads();
-            if (tid == 0) {
-                total_sc = fmaf(s_w[0], __ldg(&iweights[(size_t)m * idx_heads + h]) * w_scale, total_sc);
-            }
-            __syncthreads();
-        }
-        if (tid == 0) pool_scores[(size_t)m * n_pools + p] = total_sc;
-    }
-}
 
 __global__ void __launch_bounds__(128)
 qd_hy41_indexer_rotate_q_kernel(
@@ -3676,106 +3446,6 @@ qd_hy41_mla_pf_finalize_o_kernel(
     for (int i = tid; i < kv_rank; i += 256) dst[i] = __ldg(&src[i]) * inv_l;
 }
 
-// Fast Tensor-Core Pool Compressor for DSA Indexer (1 CTA per pool -> FP16 [n_pools, idx_dim]!)
-__global__ void __launch_bounds__(128)
-qd_hy41_indexer_build_pools_fp16_kernel(
-    const half*  __restrict__ lid_cache,
-    const float* __restrict__ kpool_ape,
-    const float* __restrict__ comp_norm_w,
-    half*        __restrict__ pools_fp16,
-    int total_kv, int n_pools, int idx_dim, int rot, int kpool,
-    float rms_eps, float freq_base
-) {
-    int p = blockIdx.x;
-    int tid = threadIdx.x;
-    int q8_lid = idx_dim < 0;
-    int dim = q8_lid ? -idx_dim : idx_dim;
-    if (p >= n_pools || tid >= dim) return;
-    int start_pos = p * kpool;
-    float g0 = -1e30f, g1 = -1e30f, g2 = -1e30f, g3 = -1e30f;
-    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-    auto load_lid = [&](int pos_k, int ape_idx, float& vo, float& go) {
-        if (q8_lid) {
-            const uint8_t* row = reinterpret_cast<const uint8_t*>(lid_cache) + (size_t)pos_k * QD_HY41_LID_Q8_ROW_BYTES;
-            int grp = tid >> 5;
-            float sv = __half2float(__ldg(reinterpret_cast<const half*>(row + 2 * dim) + grp));
-            float sg = __half2float(__ldg(reinterpret_cast<const half*>(row + 2 * dim + (dim >> 5) * 2) + grp));
-            vo = (float)__ldg(reinterpret_cast<const int8_t*>(row) + tid) * sv;
-            go = (float)__ldg(reinterpret_cast<const int8_t*>(row + dim) + tid) * sg + __ldg(&kpool_ape[ape_idx * dim + tid]);
-        } else {
-            const half* row = lid_cache + (size_t)pos_k * (2 * dim);
-            vo = __half2float(__ldg(&row[tid]));
-            go = __half2float(__ldg(&row[dim + tid])) + __ldg(&kpool_ape[ape_idx * dim + tid]);
-        }
-    };
-    if (start_pos + 0 < total_kv) load_lid(start_pos + 0, 0, v0, g0);
-    if (start_pos + 1 < total_kv) load_lid(start_pos + 1, 1, v1, g1);
-    if (start_pos + 2 < total_kv) load_lid(start_pos + 2, 2, v2, g2);
-    if (start_pos + 3 < total_kv) load_lid(start_pos + 3, 3, v3, g3);
-    idx_dim = dim;
-    float gm = fmaxf(fmaxf(g0, g1), fmaxf(g2, g3));
-    float e0 = __expf(g0 - gm), e1 = __expf(g1 - gm), e2 = __expf(g2 - gm), e3 = __expf(g3 - gm);
-    float pooled = (e0 * v0 + e1 * v1 + e2 * v2 + e3 * v3) / (e0 + e1 + e2 + e3 + 1e-20f);
-
-    __shared__ float s_w[4];
-    __shared__ float s_pk[128];
-    int wid = tid >> 5, lane = tid & 31;
-    float ss = qd_warp_sum(pooled * pooled);
-    if (lane == 0) s_w[wid] = ss;
-    __syncthreads();
-    if (wid == 0) {
-        float t = (lane < 4) ? s_w[lane] : 0.0f;
-        t = qd_warp_sum(t);
-        if (lane == 0) s_w[0] = rsqrtf(t / (float)idx_dim + rms_eps);
-    }
-    __syncthreads();
-    s_pk[tid] = pooled * s_w[0] * __ldg(&comp_norm_w[tid]);
-    __syncthreads();
-
-    int nope = idx_dim - rot;
-    int half_r = rot >> 1;
-    float pk_final;
-    if (tid < nope) {
-        pk_final = s_pk[tid];
-    } else {
-        int rt = tid - nope;
-        int pair_i = (rt < half_r) ? rt : (rt - half_r);
-        float ang = (float)start_pos * powf(freq_base, -2.0f * (float)pair_i / (float)rot);
-        float c, s;
-        __sincosf(ang, &s, &c);
-        float x0 = s_pk[nope + 2 * pair_i];
-        float x1 = s_pk[nope + 2 * pair_i + 1];
-        pk_final = (rt < half_r) ? (x0 * c - x1 * s) : (x0 * s + x1 * c);
-    }
-    pools_fp16[(size_t)p * idx_dim + tid] = __float2half(pk_final);
-}
-
-__global__ void __launch_bounds__(256)
-qd_hy41_indexer_reduce_scores_kernel(
-    const float* __restrict__ dots,     // [M * idx_heads, n_pools]
-    const float* __restrict__ iweights, // [M, idx_heads]
-    const int32_t* __restrict__ pos_gpu,
-    float* __restrict__ pool_scores,    // [M, n_pools]
-    int M, int n_pools, int idx_heads, int idx_dim, int kpool
-) {
-    int p = blockIdx.x * 256 + threadIdx.x;
-    int m = blockIdx.y;
-    if (p >= n_pools || m >= M) return;
-    int own_pool = __ldg(&pos_gpu[m]) / kpool;
-    if (p >= own_pool) {
-        pool_scores[(size_t)m * n_pools + p] = -1e30f;
-        return;
-    }
-    float w_scale = rsqrtf((float)(idx_dim * idx_heads));
-    float acc = 0.0f;
-    #pragma unroll 1
-    for (int h = 0; h < idx_heads; ++h) {
-        float d = __ldg(&dots[((size_t)m * idx_heads + h) * n_pools + p]);
-        if (d > 0.0f) acc = fmaf(d, __ldg(&iweights[(size_t)m * idx_heads + h]) * w_scale, acc);
-    }
-    pool_scores[(size_t)m * n_pools + p] = acc;
-}
-
 static __device__ __forceinline__ void* hy41_pick_slot_ptr(QdSlotPtrs8 s, int b) {
     switch (b) {
         case 0: return s.p[0];
@@ -4059,30 +3729,6 @@ qd_hy41_mla_attn_batch_kernel(
     }
 }
 
-__global__ void __launch_bounds__(256)
-qd_hy41_indexer_write_batch_fp16_kernel(
-    const float* __restrict__ iv,
-    const float* __restrict__ ig,
-    QdSlotPtrs8 lid_caches_fp16,
-    const int32_t* __restrict__ pos_gpu,
-    int B, int idx_dim
-) {
-    int b = blockIdx.x;
-    int tid = threadIdx.x;
-    int q8_lid = idx_dim < 0;
-    int dim = q8_lid ? -idx_dim : idx_dim;
-    if (b >= B || tid >= dim) return;
-    int pos = __ldg(&pos_gpu[b]);
-    if (q8_lid) {
-        uint8_t* dst = ((uint8_t*)hy41_pick_slot_ptr(lid_caches_fp16, b)) + (size_t)pos * QD_HY41_LID_Q8_ROW_BYTES;
-        hy41_write_lid_row_q8(iv + (size_t)b * dim, ig + (size_t)b * dim, dst, tid, dim);
-        return;
-    }
-    half* dst = ((half*)hy41_pick_slot_ptr(lid_caches_fp16, b)) + (size_t)pos * (2 * dim);
-    dst[tid]       = __float2half(__ldg(&iv[(size_t)b * dim + tid]));
-    dst[dim + tid] = __float2half(__ldg(&ig[(size_t)b * dim + tid]));
-}
-
 // ---- v16.0 Heterogeneous-S Batched Speculative C4 (S > 0 uniform; S < 0 packed 4x4-bit s0|s1<<4|s2<<8|s3<<12) ----
 static __device__ __forceinline__ int hy41_spec_total_m(int B, int S) {
     if (S > 0) return B * S;
@@ -4322,33 +3968,6 @@ qd_hy41_mla_attn_batch_spec_kernel(
     }
 }
 
-__global__ void __launch_bounds__(256)
-qd_hy41_indexer_write_batch_spec_fp16_kernel(
-    const float* __restrict__ iv,
-    const float* __restrict__ ig,
-    QdSlotPtrs8 lid_caches_fp16,
-    const int32_t* __restrict__ pos_gpu,
-    int B, int S, int idx_dim
-) {
-    int idx = blockIdx.x;
-    int tid = threadIdx.x;
-    int M_tot = hy41_spec_total_m(B, S);
-    int q8_lid = idx_dim < 0;
-    int dim = q8_lid ? -idx_dim : idx_dim;
-    if (idx >= M_tot || tid >= dim) return;
-    int b_end = 0;
-    int b = hy41_spec_user_of(idx, S, b_end);
-    int pos = __ldg(&pos_gpu[idx]);
-    if (q8_lid) {
-        uint8_t* dst = ((uint8_t*)hy41_pick_slot_ptr(lid_caches_fp16, b)) + (size_t)pos * QD_HY41_LID_Q8_ROW_BYTES;
-        hy41_write_lid_row_q8(iv + (size_t)idx * dim, ig + (size_t)idx * dim, dst, tid, dim);
-        return;
-    }
-    half* dst = ((half*)hy41_pick_slot_ptr(lid_caches_fp16, b)) + (size_t)pos * (2 * dim);
-    dst[tid]       = __float2half(__ldg(&iv[(size_t)idx * dim + tid]));
-    dst[dim + tid] = __float2half(__ldg(&ig[(size_t)idx * dim + tid]));
-}
-
 // ---- v18.0 Native SigLIP2 O(N)-Memory Tiled Volta Tensor Core Flash-MHA Helpers (up to 2048x2048 = 16,384 patches!) ----
 __global__ void __launch_bounds__(256)
 qd_hy41_vit_pack_tile_fp16_kernel(
@@ -4538,29 +4157,6 @@ int qd_hy41_hc_init_f32(QdRuntimeHandle* rt, int gpu_slot, const float* embd, fl
     cudaSetDevice(rt->gpu_ids[gpu_slot]);
     size_t tot = (size_t)M * hc * H;
     qd_hy41_hc_init_kernel<<<(unsigned)((tot + 255) >> 8), 256, 0, rt->compute_streams[gpu_slot]>>>(embd, h4, M, hc, H);
-    return (int)cudaGetLastError();
-}
-
-int qd_hy41_hc_pre_reduce_f32(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const float* h4, const float* mixes, const float* hc_scale, const float* hc_base,
-    float* cur_out, float* post_out, int M, int hc, int H, float hc_eps, float hc_mag
-) {
-    cudaSetDevice(rt->gpu_ids[gpu_slot]);
-    dim3 g((unsigned)((H + 255) >> 8), (unsigned)M);
-    qd_hy41_hc_pre_reduce_kernel<<<g, 256, 0, rt->compute_streams[gpu_slot]>>>(
-        h4, mixes, hc_scale, hc_base, cur_out, post_out, M, hc, H, hc_eps, hc_mag
-    );
-    return (int)cudaGetLastError();
-}
-
-int qd_hy41_hc_post_add_f32(
-    QdRuntimeHandle* rt, int gpu_slot,
-    float* h4, const float* sub_out, const float* post, int M, int hc, int H
-) {
-    cudaSetDevice(rt->gpu_ids[gpu_slot]);
-    dim3 g((unsigned)((H + 255) >> 8), (unsigned)M);
-    qd_hy41_hc_post_add_kernel<<<g, 256, 0, rt->compute_streams[gpu_slot]>>>(h4, sub_out, post, M, hc, H);
     return (int)cudaGetLastError();
 }
 
@@ -4921,117 +4517,6 @@ int qd_hy41_mla_attn_f32(
 int qd_hy41_sigmoid_mul_f32(QdRuntimeHandle* rt, int gpu_slot, float* attn_io, const float* gate, size_t n) {
     cudaSetDevice(rt->gpu_ids[gpu_slot]);
     qd_hy41_sigmoid_mul_kernel<<<(unsigned)((n + 255) >> 8), 256, 0, rt->compute_streams[gpu_slot]>>>(attn_io, gate, n);
-    return (int)cudaGetLastError();
-}
-
-int qd_hy41_indexer_write_fp16(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const float* iv, const float* ig, void* lid_cache_fp16, const int32_t* pos_gpu, int M, int idx_dim
-) {
-    cudaSetDevice(rt->gpu_ids[gpu_slot]);
-    qd_hy41_indexer_write_fp16_kernel<<<M, 256, 0, rt->compute_streams[gpu_slot]>>>(iv, ig, (half*)lid_cache_fp16, pos_gpu, M, idx_dim);
-    return (int)cudaGetLastError();
-}
-
-int qd_hy41_indexer_select_f32(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const float* iq_raw, const float* iweights, const void* lid_cache_fp16,
-    const float* kpool_ape, const float* comp_norm_w, const int32_t* pos_gpu,
-    int32_t* sel_out, int M, int total_kv, int idx_heads, int idx_dim, int rot, int kpool, int top_k,
-    float rms_eps, float freq_base
-) {
-    if (total_kv <= top_k) return 0; // All tokens fit within top_k -> caller passes NULL sel_idx for full causal!
-    cudaSetDevice(rt->gpu_ids[gpu_slot]);
-    cudaStream_t st = rt->compute_streams[gpu_slot];
-    int raw_idx_dim = idx_dim;
-    if (idx_dim < 0) idx_dim = -idx_dim;
-    int n_pools = (total_kv + kpool - 1) / kpool;
-    size_t iq_elems = (size_t)M * idx_heads * idx_dim;
-    size_t sc_elems = (size_t)M * n_pools;
-    if ((iq_elems + sc_elems) * 2 > rt->x_fp16_elems) return -2;
-
-    float* iq_rot = (float*)rt->d_x_fp16[gpu_slot];
-    float* d_scores = iq_rot + ((iq_elems + 63) & ~63ULL);
-
-    // Fast Tiled Tensor Core cuBLAS Indexer Scoring (100% HMMA speed at pp4096..65536!)
-    size_t pool_elems = (size_t)n_pools * (size_t)idx_dim;
-    size_t used_x_f32 = ((iq_elems + 63ULL) & ~63ULL) + ((sc_elems + 63ULL) & ~63ULL);
-    size_t cap_x_f32  = rt->x_fp16_elems / 2;
-    size_t per_tok_dots = (size_t)idx_heads * (size_t)n_pools;
-    size_t max_bm = (cap_x_f32 > used_x_f32 && per_tok_dots > 0) ? ((cap_x_f32 - used_x_f32) / per_tok_dots) : 0;
-    if (rt->cublas[gpu_slot] && (iq_elems + pool_elems + 256ULL) <= rt->w_fp16_elems && max_bm >= 1) {
-        half* pools16 = rt->d_w_fp16[gpu_slot];
-        half* iq16    = pools16 + ((pool_elems + 255ULL) & ~255ULL);
-        float* dots32 = d_scores + ((sc_elems + 63ULL) & ~63ULL);
-
-        dim3 gq((unsigned)idx_heads, (unsigned)M);
-        qd_hy41_indexer_rotate_q_kernel<<<gq, 128, 0, st>>>(iq_raw, iq_rot, pos_gpu, M, idx_heads, idx_dim, rot, freq_base);
-        qd_hy41_f32_to_fp16_kernel<<<(unsigned)((iq_elems + 255ULL) >> 8), 256, 0, st>>>(iq_rot, iq16, iq_elems);
-        qd_hy41_indexer_build_pools_fp16_kernel<<<n_pools, 128, 0, st>>>(
-            (const half*)lid_cache_fp16, kpool_ape, comp_norm_w, pools16,
-            total_kv, n_pools, raw_idx_dim, rot, kpool, rms_eps, freq_base
-        );
-        float one = 1.0f, zero = 0.0f;
-        int stripe = (max_bm < (size_t)M) ? (int)max_bm : M;
-        for (int m0 = 0; m0 < M; m0 += stripe) {
-            int bm = (M - m0 < stripe) ? (M - m0) : stripe;
-            cublasGemmEx(
-                rt->cublas[gpu_slot], CUBLAS_OP_T, CUBLAS_OP_N,
-                n_pools, bm * idx_heads, idx_dim, &one,
-                pools16, CUDA_R_16F, idx_dim,
-                iq16 + (size_t)m0 * idx_heads * idx_dim, CUDA_R_16F, idx_dim,
-                &zero, dots32, CUDA_R_32F, n_pools,
-                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
-            );
-            dim3 gr((unsigned)((n_pools + 255) >> 8), (unsigned)bm);
-            qd_hy41_indexer_reduce_scores_kernel<<<gr, 256, 0, st>>>(
-                dots32, iweights + (size_t)m0 * idx_heads, pos_gpu + m0,
-                d_scores + (size_t)m0 * n_pools, bm, n_pools, idx_heads, idx_dim, kpool
-            );
-        }
-    } else {
-        dim3 gq((unsigned)idx_heads, (unsigned)M);
-        qd_hy41_indexer_rotate_q_kernel<<<gq, 128, 0, st>>>(iq_raw, iq_rot, pos_gpu, M, idx_heads, idx_dim, rot, freq_base);
-        qd_hy41_indexer_score_pools_kernel<<<n_pools, 128, 0, st>>>(
-            iq_rot, iweights, (const half*)lid_cache_fp16, kpool_ape, comp_norm_w, pos_gpu,
-            d_scores, M, total_kv, n_pools, idx_heads, raw_idx_dim, rot, kpool, rms_eps, freq_base
-        );
-    }
-
-    // Host Top-K pool gather (only runs when seq_len > 2048; tiny n_pools = seq/4!)
-    std::vector<float> h_scores(sc_elems);
-    std::vector<int32_t> h_pos(M);
-    cudaMemcpyAsync(h_scores.data(), d_scores, sc_elems * sizeof(float), cudaMemcpyDeviceToHost, st);
-    cudaMemcpyAsync(h_pos.data(), pos_gpu, M * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
-    cudaStreamSynchronize(st);
-
-    int n_top_pools = top_k / kpool - 1;
-    std::vector<int32_t> h_sel((size_t)M * top_k, -1);
-    std::vector<int32_t> order(n_pools);
-    for (int m = 0; m < M; ++m) {
-        int own_pool = h_pos[m] / kpool;
-        const float* sm = h_scores.data() + (size_t)m * n_pools;
-        int avail = (own_pool < n_pools) ? own_pool : n_pools;
-        for (int i = 0; i < avail; ++i) order[i] = i;
-        int pick = (n_top_pools < avail) ? n_top_pools : avail;
-        if (pick > 0 && pick < avail) {
-            std::nth_element(order.begin(), order.begin() + pick, order.begin() + avail,
-                [&](int a, int b) { return sm[a] > sm[b]; });
-        }
-        int32_t* dst = h_sel.data() + (size_t)m * top_k;
-        int out_c = 0;
-        for (int i = 0; i < pick; ++i) {
-            int p0 = order[i] * kpool;
-            for (int j = 0; j < kpool && out_c < top_k; ++j) dst[out_c++] = p0 + j;
-        }
-        // Always include own tail pool!
-        int tp0 = own_pool * kpool;
-        for (int j = 0; j < kpool && out_c < top_k; ++j) {
-            int pos_c = tp0 + j;
-            if (pos_c <= h_pos[m]) dst[out_c++] = pos_c;
-        }
-    }
-    cudaMemcpyAsync(sel_out, h_sel.data(), h_sel.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st);
     return (int)cudaGetLastError();
 }
 
@@ -5407,19 +4892,6 @@ int qd_hy41_mla_attn_batch_f32(
     return (int)cudaGetLastError();
 }
 
-int qd_hy41_indexer_write_batch_fp16(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const float* iv, const float* ig, QdSlotPtrs8 lid_caches_fp16,
-    const int32_t* pos_gpu, int B, int idx_dim
-) {
-    if (!rt || B <= 0 || B > 8) return -1;
-    cudaSetDevice(rt->gpu_ids[gpu_slot]);
-    qd_hy41_indexer_write_batch_fp16_kernel<<<B, 256, 0, rt->compute_streams[gpu_slot]>>>(
-        iv, ig, lid_caches_fp16, pos_gpu, B, idx_dim
-    );
-    return (int)cudaGetLastError();
-}
-
 int qd_hy41_vit_mha_bidir(
     QdRuntimeHandle* rt, int gpu_slot,
     const float* q_f32, const float* k_f32, const float* v_f32,
@@ -5615,21 +5087,6 @@ int qd_hy41_mla_attn_batch_spec_f32(
     }
     qd_hy41_mla_attn_batch_spec_kernel<<<g, 256, 0, rt->compute_streams[gpu_slot]>>>(
         q_cur, kv_caches_fp16, attn_sinks, pos_gpu, out_latent, xq, xd, B, S, n_head, kv_rank, rot, kq_scale, is_swa, swa_window
-    );
-    return (int)cudaGetLastError();
-}
-
-int qd_hy41_indexer_write_batch_spec_fp16(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const float* iv, const float* ig, QdSlotPtrs8 lid_caches_fp16,
-    const int32_t* pos_gpu, int B, int S, int idx_dim
-) {
-    if (!rt || B <= 0 || B > 8 || S == 0) return -1;
-    int M_tot = hy41_spec_total_m_host(B, S);
-    if (M_tot <= 0 || M_tot > 16) return -1;
-    cudaSetDevice(rt->gpu_ids[gpu_slot]);
-    qd_hy41_indexer_write_batch_spec_fp16_kernel<<<M_tot, 256, 0, rt->compute_streams[gpu_slot]>>>(
-        iv, ig, lid_caches_fp16, pos_gpu, B, S, idx_dim
     );
     return (int)cudaGetLastError();
 }

@@ -25,7 +25,7 @@ Unlike Hopper/Blackwell (`sm_90`/`sm_120a`) or NVLink SXM clusters, a commodity 
 | `qd-core` | Model configs (`Qwen4ExpConfig`, `Hy41Config`), GGML/SOA dtype byte-math, exclusive memory planner, RFC 8259 JSON parser/serializer |
 | `qd-io` | Zero-copy Linux `mmap` (`MADV_HUGEPAGE` THP), multi-shard GGUF v3, sidecar auto-discovery (`DFly2.1`, `engram-IQ4_NL`, `mmproj`), Safetensors |
 | `qd-tokenizer` | Pure-Rust Byte-Level BPE (`qwen35` + `hy_v4`), UTF-8 streaming decoder, native tool-call & `preserved_thinking` chat templates |
-| `qd-kernels` | Safe FFI bridge to `libqd_cuda.a` (**`822 / 822`** Volta `sm_70` kernels verified `0 B stack / 0 B spill`) |
+| `qd-kernels` | Safe FFI bridge to `libqd_cuda.a` (**`811 / 811`** live Volta `sm_70` kernels verified `0 B stack / 0 B spill`, `0` unused wrappers) |
 | `qd-spec` | 12-Node `DualConfTreeGate` renewal-rate tree controller, Closed-Form Dinkelbach + Online PAV, TAGE/RAS/SAM/6-Gram hybrid drafter, strict `TVD=0` Stateless Gumbel-Max sampler, `ThinkingGuard` + code-fence-aware `BilingualSoftLoopGuard` |
 | `qd-model` | Dual-architecture execution engines: **`qwen4exp`** (`Swift-1.5-Qwen3.8-Flash-Next` + `Qwen3-VL` + `12-Node TreeWY MTP`) and **`hy_v4_flash`** (`Hy4.1-flash-Unbound-v1.0` + `SigLIP2` + `DFly2.1`) |
 | `qd-cli` | Unified `qiangdong` binary (`probe`, `inspect`, `plan`, `run`, `bench`, `serve` OpenAI + Anthropic HTTP/1.1 + SSE + `/tokenize` + `/detokenize` + `/v1/messages/count_tokens`) |
@@ -68,7 +68,7 @@ Unlike Hopper/Blackwell (`sm_90`/`sm_120a`) or NVLink SXM clusters, a commodity 
 ## 5. Strict Quality & Verification Gates
 
 Every build executes `scripts/build_v100.sh`, enforcing:
-1. **`scripts/audit_sass.sh`**: `cuobjdump --dump-sass` across `target/libqd_cuda.a` — **`822 / 822` Volta `sm_70` kernels MUST report `0` `LDL` and `0` `STL` local/stack spill instructions**.
+1. **`scripts/audit_sass.sh`**: `cuobjdump --dump-sass` across `target/libqd_cuda.a` — **`811 / 811` Volta `sm_70` kernels MUST report `0` `LDL` and `0` `STL` local/stack spill instructions** (`0` dead/unlaunched kernels).
 2. **`RUSTFLAGS='-D warnings' cargo build --release --workspace`**: Zero Rust warnings, zero external crates.
 3. **`cargo test --release --workspace`**: **`25 / 25`** unit tests PASS.
 4. **Live Production QA (`56 / 56`)**: 18-scenario gauntlet (code, math, SVG, strict JSON, streaming & multi-tool calls, Anthropic thinking, vision JPEG/BMP/RGBA, 32K C4 stress, RFC 9112 smuggling) + 16-scenario agentic/tool suite + 12-scenario edge-case suite + 10-scenario real-user E2E workflow.

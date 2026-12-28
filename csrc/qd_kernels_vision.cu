@@ -72,17 +72,6 @@ qd_vit_add_residual_f32_kernel(float* __restrict__ dst, const float* __restrict_
     if (idx < n) dst[idx] += src[idx];
 }
 
-// Exact PyTorch tanh-GELU used by Qwen3-VL ViT & Merger
-__global__ void __launch_bounds__(256)
-qd_vit_gelu_f32_kernel(float* __restrict__ x, size_t n) {
-    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) {
-        float v = x[idx];
-        float c = 0.7978845608028654f * (v + 0.044715f * v * v * v);
-        x[idx] = 0.5f * v * (1.0f + tanhf(c));
-    }
-}
-
 __global__ void __launch_bounds__(256)
 qd_vit_bf16_to_fp16_kernel(const uint16_t* __restrict__ src, half* __restrict__ dst, size_t n) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -306,13 +295,6 @@ int qd_vit_layernorm_f32(QdRuntimeHandle* rt, int gpu_slot, const float* x, cons
     if (!rt || M <= 0 || D <= 0) return -1;
     cudaSetDevice(rt->gpu_ids[gpu_slot]);
     qd_vit_layernorm_f32_kernel<<<M, 256, 0, rt->compute_streams[gpu_slot]>>>(x, w, b, y, D, eps);
-    return (int)cudaGetLastError();
-}
-
-int qd_vit_gelu_f32(QdRuntimeHandle* rt, int gpu_slot, float* x, size_t n) {
-    if (!rt || n == 0) return 0;
-    cudaSetDevice(rt->gpu_ids[gpu_slot]);
-    qd_vit_gelu_f32_kernel<<<(unsigned)((n + 255) >> 8), 256, 0, rt->compute_streams[gpu_slot]>>>(x, n);
     return (int)cudaGetLastError();
 }
 

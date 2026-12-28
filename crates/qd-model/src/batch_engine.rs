@@ -451,6 +451,116 @@ impl ActiveSlot {
     fn is_decoding(&self) -> bool {
         !self.is_prefilling() && self.pending_tok.is_some()
     }
+
+    /// Single source of truth for token acceptance across linear-spec, TreeWY, and prefill paths:
+    /// applies `force_next_tok`, code-fence/newline-aligned `ThinkingGuard`, `BilingualSoftLoopGuard`,
+    /// stop-string truncation, SSE streaming, and sequence/max_tokens limits.
+    /// Returns `(emitted_tok, forced_override, finished, abnormal_end)`.
+    fn commit_emitted_token(
+        &mut self,
+        mut next_tok: u32,
+        tok_pos: usize,
+        tokenizer: &qd_tokenizer::BpeTokenizer,
+        max_seq_len: usize,
+        slot_concurrent_limit: usize,
+        observe_shield: bool,
+        push_cpu_drafter: bool,
+    ) -> (u32, bool, bool, bool) {
+        let mut forced_override = false;
+        let mut finished = false;
+        let mut abnormal_end = false;
+
+        if let Some(ft) = self.force_next_tok.take() {
+            if ft != next_tok { forced_override = true; }
+            next_tok = ft;
+        }
+        // Newline & code-fence aligned graceful thinking budget: never slice a number or open code block mid-line!
+        // Wait up to +16 tokens for `\n` (or +48 tokens if inside an unclosed ``` code fence).
+        if self.guard.in_think
+            && self.orig_think_budget > 0
+            && self.guard.think_tokens + 1 >= self.guard.think_budget
+            && self.generated + 24 < self.params.max_tokens
+        {
+            let in_open_fence = self.full_text.matches("```").count() % 2 == 1;
+            let max_grace = if in_open_fence { 48 } else { 16 };
+            if self.guard.think_budget < self.orig_think_budget + max_grace {
+                let b = tokenizer.decode_token_bytes(next_tok);
+                if in_open_fence || !b.contains(&b'\n') {
+                    self.guard.think_budget += 1;
+                }
+            }
+        }
+        match self.guard.observe(next_tok) {
+            GuardAction::Continue => {}
+            GuardAction::ForceCloseThink(end_id) => {
+                if end_id != next_tok {
+                    forced_override = true;
+                    // Follow forced `</think>` with exact `\n\n` boundary so Qwen immediately
+                    // switches into clean final-answer mode instead of continuing mid-thought!
+                    self.force_next_tok = tokenizer.token_to_id.get("ĊĊ").copied();
+                }
+                next_tok = end_id;
+            }
+            GuardAction::ForceStopLoop => { finished = true; abnormal_end = true; }
+        }
+        if next_tok == tokenizer.eos_id || Some(next_tok) == tokenizer.im_end_id {
+            finished = true;
+        }
+
+        if !finished {
+            if self.first_token_at.is_none() {
+                self.first_token_at = Some(Instant::now());
+            }
+            self.generated += 1;
+            if observe_shield {
+                self.shield.observe_token(next_tok);
+            }
+            self.all_tokens.push(next_tok);
+            if push_cpu_drafter {
+                self.cpu_drafter.push_token(next_tok);
+            }
+            self.pending_tok = Some(next_tok);
+
+            let piece = self.decoder.push_bytes(&tokenizer.decode_token_bytes(next_tok));
+            if !piece.is_empty() {
+                if self.guard.in_think && self.soft_loop.observe_think_text(&piece) {
+                    self.guard.think_budget = self.guard.think_tokens + 1;
+                    self.orig_think_budget = self.guard.think_tokens + 1;
+                    self.soft_loop.clear();
+                }
+                let prev_len = self.full_text.len();
+                self.full_text.push_str(&piece);
+                let mut cut_at: Option<usize> = None;
+                for stop_s in &self.params.stop_strings {
+                    if stop_s.is_empty() { continue; }
+                    let mut win_start = prev_len.saturating_sub(stop_s.len());
+                    while win_start > 0 && !self.full_text.is_char_boundary(win_start) {
+                        win_start -= 1;
+                    }
+                    if let Some(rel) = self.full_text[win_start..].find(stop_s.as_str()) {
+                        let abs = win_start + rel;
+                        cut_at = Some(match cut_at { Some(c) => c.min(abs), None => abs });
+                    }
+                }
+                if let Some(abs) = cut_at {
+                    if abs > prev_len {
+                        let prefix = self.full_text[prev_len..abs].to_string();
+                        let _ = self.reply_tx.send(BatchStreamEvent::Token(prefix));
+                    }
+                    self.full_text.truncate(abs);
+                    finished = true;
+                } else if self.reply_tx.send(BatchStreamEvent::Token(piece)).is_err() {
+                    finished = true;
+                    abnormal_end = true;
+                }
+            }
+            let slot_lim = if self.is_mega_exclusive { max_seq_len } else { slot_concurrent_limit };
+            if self.generated >= self.params.max_tokens || tok_pos + 1 >= slot_lim {
+                finished = true;
+            }
+        }
+        (next_tok, forced_override, finished, abnormal_end)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -5224,8 +5334,6 @@ impl PipelineBatchEngine {
         let v_sz = cfg.vocab_size;
         let h = cfg.embedding_length;
         let hc_dim = cfg.hc_count * h;
-        let eos_id = tokenizer.eos_id;
-        let im_end_id = tokenizer.im_end_id;
         let is_greedy_packed = logits_all.len() == m;
         let last_gpu = st_last.gpu_slot;
         let d_h4_last = st_last.arena.d_h4;
@@ -5250,7 +5358,7 @@ impl PipelineBatchEngine {
             for step in 0..=k {
                 let row_idx = bi * spec_s + step;
                 let tok_pos = start_pos + step + 1;
-                let mut next_tok = if is_greedy_packed {
+                let next_tok = if is_greedy_packed {
                     logits_all[row_idx].to_bits()
                 } else {
                     let row_logits = &logits_all[row_idx * v_sz..(row_idx + 1) * v_sz];
@@ -5264,93 +5372,11 @@ impl PipelineBatchEngine {
                     )
                 };
 
-                let mut forced_override = false;
-                if let Some(ft) = sl.force_next_tok.take() {
-                    if ft != next_tok { forced_override = true; }
-                    next_tok = ft;
-                }
-                // Newline & code-fence aligned graceful thinking budget: never slice a number or open code block mid-line!
-                // Wait up to +16 tokens for `\n` (or +48 tokens if inside an unclosed ``` code fence).
-                if sl.guard.in_think
-                    && sl.orig_think_budget > 0
-                    && sl.guard.think_tokens + 1 >= sl.guard.think_budget
-                    && sl.generated + 24 < sl.params.max_tokens
-                {
-                    let in_open_fence = sl.full_text.matches("```").count() % 2 == 1;
-                    let max_grace = if in_open_fence { 48 } else { 16 };
-                    if sl.guard.think_budget < sl.orig_think_budget + max_grace {
-                        let b = tokenizer.decode_token_bytes(next_tok);
-                        if in_open_fence || !b.contains(&b'\n') {
-                            sl.guard.think_budget += 1;
-                        }
-                    }
-                }
-                match sl.guard.observe(next_tok) {
-                    GuardAction::Continue => {}
-                    GuardAction::ForceCloseThink(end_id) => {
-                        if end_id != next_tok {
-                            forced_override = true;
-                            // Follow forced `</think>` with exact `\n\n` boundary so Qwen immediately
-                            // switches into clean final-answer mode instead of continuing mid-thought!
-                            sl.force_next_tok = tokenizer.token_to_id.get("ĊĊ").copied();
-                        }
-                        next_tok = end_id;
-                    }
-                    GuardAction::ForceStopLoop => { finished = true; abnormal_end = true; }
-                }
-                if next_tok == eos_id || Some(next_tok) == im_end_id {
-                    finished = true;
-                }
-
-                if !finished {
-                    if sl.first_token_at.is_none() {
-                        sl.first_token_at = Some(Instant::now());
-                    }
-                    sl.generated += 1;
-                    sl.shield.observe_token(next_tok);
-                    sl.all_tokens.push(next_tok);
-                    sl.cpu_drafter.push_token(next_tok);
-                    sl.pending_tok = Some(next_tok);
-
-                    let piece = sl.decoder.push_bytes(&tokenizer.decode_token_bytes(next_tok));
-                    if !piece.is_empty() {
-                        // Bilingual EN/CJK paraphrased soft-loop pivot inside `<think>`!
-                        if sl.guard.in_think && sl.soft_loop.observe_think_text(&piece) {
-                            sl.guard.think_budget = sl.guard.think_tokens + 1;
-                            sl.orig_think_budget = sl.guard.think_tokens + 1;
-                            sl.soft_loop.clear();
-                        }
-                        let prev_len = sl.full_text.len();
-                        sl.full_text.push_str(&piece);
-                        let mut cut_at: Option<usize> = None;
-                        for stop_s in &sl.params.stop_strings {
-                            if stop_s.is_empty() { continue; }
-                            let mut win_start = prev_len.saturating_sub(stop_s.len());
-                            while win_start > 0 && !sl.full_text.is_char_boundary(win_start) {
-                                win_start -= 1;
-                            }
-                            if let Some(rel) = sl.full_text[win_start..].find(stop_s.as_str()) {
-                                let abs = win_start + rel;
-                                cut_at = Some(match cut_at { Some(c) => c.min(abs), None => abs });
-                            }
-                        }
-                        if let Some(abs) = cut_at {
-                            if abs > prev_len {
-                                let prefix = sl.full_text[prev_len..abs].to_string();
-                                let _ = sl.reply_tx.send(BatchStreamEvent::Token(prefix));
-                            }
-                            sl.full_text.truncate(abs);
-                            finished = true;
-                        } else if sl.reply_tx.send(BatchStreamEvent::Token(piece)).is_err() {
-                            finished = true;
-                            abnormal_end = true;
-                        }
-                    }
-                    let slot_lim = if sl.is_mega_exclusive { max_seq_len } else { slot_concurrent_limit };
-                    if sl.generated >= sl.params.max_tokens || tok_pos + 1 >= slot_lim {
-                        finished = true;
-                    }
-                }
+                let (next_tok, forced_override, tok_finished, tok_abn) = sl.commit_emitted_token(
+                    next_tok, tok_pos, tokenizer, max_seq_len, slot_concurrent_limit, true, true,
+                );
+                finished = tok_finished;
+                if tok_abn { abnormal_end = true; }
 
                 acc = step;
                 if finished {
@@ -5610,8 +5636,6 @@ impl PipelineBatchEngine {
         let v_sz = self.cfg.vocab_size;
         let h = self.cfg.embedding_length;
         let hc_dim = self.cfg.hc_count * h;
-        let eos_id = self.tokenizer.eos_id;
-        let im_end_id = self.tokenizer.im_end_id;
         let is_packed = logits_all.len() == n_b;
         let half = (self.max_slots / 2).max(1);
         let last_idx = self.stages.len() - 1;
@@ -5634,7 +5658,7 @@ impl PipelineBatchEngine {
             loop {
                 let depth_cur = tree.depths[cur] as usize;
                 let tok_pos = start_pos + depth_cur + 1;
-                let mut next_tok = if is_packed {
+                let next_tok = if is_packed {
                     logits_all[cur].to_bits()
                 } else {
                     let row_logits = &logits_all[cur * v_sz..(cur + 1) * v_sz];
@@ -5648,88 +5672,11 @@ impl PipelineBatchEngine {
                     )
                 };
 
-                let mut forced_override = false;
-                if let Some(ft) = sl.force_next_tok.take() {
-                    if ft != next_tok { forced_override = true; }
-                    next_tok = ft;
-                }
-                if sl.guard.in_think
-                    && sl.orig_think_budget > 0
-                    && sl.guard.think_tokens + 1 >= sl.guard.think_budget
-                    && sl.generated + 24 < sl.params.max_tokens
-                {
-                    let in_open_fence = sl.full_text.matches("```").count() % 2 == 1;
-                    let max_grace = if in_open_fence { 48 } else { 16 };
-                    if sl.guard.think_budget < sl.orig_think_budget + max_grace {
-                        let b = self.tokenizer.decode_token_bytes(next_tok);
-                        if in_open_fence || !b.contains(&b'\n') {
-                            sl.guard.think_budget += 1;
-                        }
-                    }
-                }
-                match sl.guard.observe(next_tok) {
-                    GuardAction::Continue => {}
-                    GuardAction::ForceCloseThink(end_id) => {
-                        if end_id != next_tok {
-                            forced_override = true;
-                            sl.force_next_tok = self.tokenizer.token_to_id.get("ĊĊ").copied();
-                        }
-                        next_tok = end_id;
-                    }
-                    GuardAction::ForceStopLoop => { finished = true; abnormal_end = true; }
-                }
-                if next_tok == eos_id || Some(next_tok) == im_end_id {
-                    finished = true;
-                }
-
-                if !finished {
-                    if sl.first_token_at.is_none() {
-                        sl.first_token_at = Some(Instant::now());
-                    }
-                    sl.generated += 1;
-                    sl.shield.observe_token(next_tok);
-                    sl.all_tokens.push(next_tok);
-                    sl.cpu_drafter.push_token(next_tok);
-                    sl.pending_tok = Some(next_tok);
-
-                    let piece = sl.decoder.push_bytes(&self.tokenizer.decode_token_bytes(next_tok));
-                    if !piece.is_empty() {
-                        if sl.guard.in_think && sl.soft_loop.observe_think_text(&piece) {
-                            sl.guard.think_budget = sl.guard.think_tokens + 1;
-                            sl.orig_think_budget = sl.guard.think_tokens + 1;
-                            sl.soft_loop.clear();
-                        }
-                        let prev_len = sl.full_text.len();
-                        sl.full_text.push_str(&piece);
-                        let mut cut_at: Option<usize> = None;
-                        for stop_s in &sl.params.stop_strings {
-                            if stop_s.is_empty() { continue; }
-                            let mut win_start = prev_len.saturating_sub(stop_s.len());
-                            while win_start > 0 && !sl.full_text.is_char_boundary(win_start) {
-                                win_start -= 1;
-                            }
-                            if let Some(rel) = sl.full_text[win_start..].find(stop_s.as_str()) {
-                                let abs = win_start + rel;
-                                cut_at = Some(match cut_at { Some(c) => c.min(abs), None => abs });
-                            }
-                        }
-                        if let Some(abs) = cut_at {
-                            if abs > prev_len {
-                                let prefix = sl.full_text[prev_len..abs].to_string();
-                                let _ = sl.reply_tx.send(BatchStreamEvent::Token(prefix));
-                            }
-                            sl.full_text.truncate(abs);
-                            finished = true;
-                        } else if sl.reply_tx.send(BatchStreamEvent::Token(piece)).is_err() {
-                            finished = true;
-                            abnormal_end = true;
-                        }
-                    }
-                    let slot_lim = if sl.is_mega_exclusive { self.max_seq_len } else { self.slot_concurrent_limit };
-                    if sl.generated >= sl.params.max_tokens || tok_pos + 1 >= slot_lim {
-                        finished = true;
-                    }
-                }
+                let (next_tok, forced_override, tok_finished, tok_abn) = sl.commit_emitted_token(
+                    next_tok, tok_pos, &self.tokenizer, self.max_seq_len, self.slot_concurrent_limit, true, true,
+                );
+                if tok_finished { finished = true; }
+                if tok_abn { abnormal_end = true; }
 
                 if finished {
                     break;
@@ -5881,8 +5828,6 @@ impl PipelineBatchEngine {
         logits_all: &[f32],
     ) -> Result<()> {
         let v_sz = self.cfg.vocab_size;
-        let eos_id = self.tokenizer.eos_id;
-        let im_end_id = self.tokenizer.im_end_id;
 
         let mut to_park: Vec<(usize, Vec<u32>, u64)> = Vec::new();
 
@@ -5892,7 +5837,7 @@ impl PipelineBatchEngine {
             if sl.pending_tok.is_some() {
                 sl.seq_len += 1;
             }
-            let mut next_tok = if logits_all.len() == sids.len() {
+            let next_tok = if logits_all.len() == sids.len() {
                 logits_all[bi].to_bits()
             } else {
                 let row_logits = &logits_all[bi * v_sz..(bi + 1) * v_sz];
@@ -5906,97 +5851,17 @@ impl PipelineBatchEngine {
                 )
             };
 
-            let mut finished = false;
-            let mut abnormal_end = false;
-            if let Some(ft) = sl.force_next_tok.take() {
-                next_tok = ft;
-            }
-            if sl.guard.in_think
-                && sl.orig_think_budget > 0
-                && sl.guard.think_tokens + 1 >= sl.guard.think_budget
-                && sl.generated + 24 < sl.params.max_tokens
-            {
-                let in_open_fence = sl.full_text.matches("```").count() % 2 == 1;
-                let max_grace = if in_open_fence { 48 } else { 16 };
-                if sl.guard.think_budget < sl.orig_think_budget + max_grace {
-                    let b = self.tokenizer.decode_token_bytes(next_tok);
-                    if in_open_fence || !b.contains(&b'\n') {
-                        sl.guard.think_budget += 1;
-                    }
-                }
-            }
-            match sl.guard.observe(next_tok) {
-                GuardAction::Continue => {}
-                GuardAction::ForceCloseThink(end_id) => {
-                    if end_id != next_tok {
-                        sl.force_next_tok = self.tokenizer.token_to_id.get("ĊĊ").copied();
-                    }
-                    next_tok = end_id;
-                }
-                GuardAction::ForceStopLoop => { finished = true; abnormal_end = true; }
-            }
-            if next_tok == eos_id || Some(next_tok) == im_end_id {
-                finished = true;
-            }
-
-            if !finished {
-                if sl.first_token_at.is_none() {
-                    sl.first_token_at = Some(Instant::now());
-                }
-                sl.generated += 1;
-                if self.cv_cfg.auto_shield {
-                    sl.shield.observe_token(next_tok);
-                }
-                sl.all_tokens.push(next_tok);
-                if sl.cpu_drafter_primed {
-                    sl.cpu_drafter.push_token(next_tok);
-                }
-                sl.pending_tok = Some(next_tok);
-
-                let piece = sl.decoder.push_bytes(&self.tokenizer.decode_token_bytes(next_tok));
-                if !piece.is_empty() {
-                    if sl.guard.in_think && sl.soft_loop.observe_think_text(&piece) {
-                        sl.guard.think_budget = sl.guard.think_tokens + 1;
-                        sl.orig_think_budget = sl.guard.think_tokens + 1;
-                        sl.soft_loop.clear();
-                    }
-                    let prev_len = sl.full_text.len();
-                    sl.full_text.push_str(&piece);
-                    let mut cut_at: Option<usize> = None;
-                    for stop_s in &sl.params.stop_strings {
-                        if stop_s.is_empty() { continue; }
-                        let mut win_start = prev_len.saturating_sub(stop_s.len());
-                        while win_start > 0 && !sl.full_text.is_char_boundary(win_start) {
-                            win_start -= 1;
-                        }
-                        if let Some(rel) = sl.full_text[win_start..].find(stop_s.as_str()) {
-                            let abs = win_start + rel;
-                            cut_at = Some(match cut_at { Some(c) => c.min(abs), None => abs });
-                        }
-                    }
-                    if let Some(abs) = cut_at {
-                        if abs > prev_len {
-                            let prefix = sl.full_text[prev_len..abs].to_string();
-                            let _ = sl.reply_tx.send(BatchStreamEvent::Token(prefix));
-                        }
-                        sl.full_text.truncate(abs);
-                        finished = true;
-                    } else if sl.reply_tx.send(BatchStreamEvent::Token(piece)).is_err() {
-                        // Client disconnected early -> immediately free slot!
-                        finished = true;
-                        abnormal_end = true;
-                    }
-                }
-                let slot_lim = if sl.is_mega_exclusive { self.max_seq_len } else { self.slot_concurrent_limit };
-                if sl.generated >= sl.params.max_tokens || sl.seq_len + 1 >= slot_lim {
-                    finished = true;
-                }
-                // Prime HybridCpuDrafter AFTER Token #1 SSE chunk is flushed to the client (0ms TTFT overhead!)
-                if !finished && !sl.cpu_drafter_primed {
-                    sl.cpu_drafter.prime_prompt(&sl.prompt_tokens, self.cfg.ple_image_token_id, v_sz as u32);
-                    sl.cpu_drafter.push_token(next_tok);
-                    sl.cpu_drafter_primed = true;
-                }
+            let tok_pos_cur = sl.seq_len;
+            let push_drafter = sl.cpu_drafter_primed;
+            let (next_tok, _, finished, abnormal_end) = sl.commit_emitted_token(
+                next_tok, tok_pos_cur, &self.tokenizer, self.max_seq_len, self.slot_concurrent_limit,
+                self.cv_cfg.auto_shield, push_drafter,
+            );
+            // Prime HybridCpuDrafter AFTER Token #1 SSE chunk is flushed to the client (0ms TTFT overhead!)
+            if !finished && !sl.cpu_drafter_primed {
+                sl.cpu_drafter.prime_prompt(&sl.prompt_tokens, self.cfg.ple_image_token_id, v_sz as u32);
+                sl.cpu_drafter.push_token(next_tok);
+                sl.cpu_drafter_primed = true;
             }
 
             if finished {

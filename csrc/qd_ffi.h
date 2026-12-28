@@ -64,8 +64,6 @@ int qd_runtime_p2p_enabled(const QdRuntimeHandle* rt);
 // ---- Memory Management ----
 void* qd_malloc_gpu(QdRuntimeHandle* rt, int gpu_slot, size_t bytes);
 void  qd_free_gpu(QdRuntimeHandle* rt, int gpu_slot, void* ptr);
-void* qd_malloc_pinned(size_t bytes);
-void  qd_free_pinned(void* ptr);
 int   qd_memcpy_h2d(QdRuntimeHandle* rt, int gpu_slot, void* dst_gpu, const void* src_host, size_t bytes, int async_dma);
 int   qd_memcpy_h2d_nosync(QdRuntimeHandle* rt, int gpu_slot, void* dst_gpu, const void* src_host, size_t bytes);
 int   qd_memcpy_d2h(QdRuntimeHandle* rt, int gpu_slot, void* dst_host, const void* src_gpu, size_t bytes);
@@ -114,13 +112,6 @@ int qd_linear_forward_scaled(
 );
 
 // Fast pinned-staged cold weight upload (copies pageable mmap -> pinned ring -> async PCIe DMA!)
-int qd_upload_cold_via_pinned(
-    QdRuntimeHandle* rt,
-    int gpu_slot,
-    void* dst_gpu,
-    const void* src_pageable,
-    size_t bytes
-);
 
 // ---- Exact qwen4exp Architecture Kernels (Batched M >= 1) ----
 int qd_per_stream_rmsnorm_f32(
@@ -201,20 +192,6 @@ int qd_gr_up_gated_mean_mt_q8_soa_ex(
     float* hidden_out,
     int M, int hc, int H, int K, int write_q8
 );
-int qd_moe_hot_grouped_from_router(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const float* router_logits_gpu,
-    const void* const* exp_gate_ptrs_gpu,
-    const void* const* exp_up_ptrs_gpu,
-    const void* const* exp_down_ptrs_gpu,
-    const uint8_t* exp_gpu_slot_gpu,
-    int target_gpu,
-    int gate_dtype, int down_dtype,
-    const float* x_gpu,
-    float* act_gpu,
-    float* accum_gpu,
-    int M, int E, int K_used, int H, int FFN
-);
 
 // Per-Layer CUDA Graph Capture & Replay (collapses ~1,200 M=1 launches/tok -> ~72!)
 int qd_graph_begin_capture(QdRuntimeHandle* rt, int gpu_slot);
@@ -251,11 +228,6 @@ int qd_broadcast_emb_to_h4_f32(
     int M, int hc, int H
 );
 
-int qd_ple_inject(
-    QdRuntimeHandle* rt, int gpu_slot,
-    float* hidden, const float* ple_emb, const float* gate_scale,
-    int M, int H
-);
 
 // GDN (36L): GGML-native [4, C] (k + 4*c) Conv1D + SiLU + Exact DeltaNet Recurrence
 int qd_gdn_conv1d_silu(
@@ -485,19 +457,6 @@ typedef struct QdColdGpuScratch {
     int32_t max_rows;
 } QdColdGpuScratch;
 
-int qd_dispatch_cold_moe_dual_gpu(
-    QdRuntimeHandle* rt,
-    const QdColdGpuScratch* sc0,
-    const QdColdGpuScratch* sc1, // NULL if single-GPU or no GPU1 work
-    const uint8_t* gate_raw,
-    const uint8_t* up_raw,
-    const uint8_t* down_raw,
-    int gate_dtype, int up_dtype, int down_dtype,
-    size_t gate_exp_bytes, size_t up_exp_bytes, size_t down_exp_bytes,
-    const int32_t* g0_eids, const int32_t* g0_offs, const int32_t* g0_cnts, int g0_num,
-    const int32_t* g1_eids, const int32_t* g1_offs, const int32_t* g1_cnts, int g1_num,
-    int H, int FFN
-);
 
 // INTERLEAVED Dual-GPU Hot + Cold MoE Pipeline:
 // Interleaves 1 double-buffered cold DMA expert with H_batch hot experts per GPU in 2 parallel
@@ -772,7 +731,6 @@ int qd_gr_up_gated_mean_mt_q8_soa(
 // v8.0 Zero-Thread Small-Payload Async Mirror & Fused Single-Sync Overlapped Relay (GPU0 -> GPU1!)
 int qd_mirror_small_start(QdRuntimeHandle* rt, const float* src_gpu0, int count);
 int qd_mirror_small_finish(QdRuntimeHandle* rt, float* dst_gpu1, float* x_host_out, int count);
-int qd_relay_topk_g0_to_g1(QdRuntimeHandle* rt, const int32_t* ids_g0, const float* w_g0, int32_t* ids_g1, float* w_g1, int count);
 int qd_relay_hidden_and_topk_start(QdRuntimeHandle* rt, const float* hidden_g0, int hidden_count, const int32_t* ids_g0, const float* w_g0, int topk_count, int hidden_already_started);
 int qd_relay_hidden_and_topk_finish(QdRuntimeHandle* rt, float* hidden_g1, int hidden_count, int32_t* ids_g1, float* w_g1, int topk_count);
 
@@ -1066,7 +1024,6 @@ int qd_cpu_moe_cold_socket_f32(
 // v8.5 Native Volta (sm_70) Qwen3-VL Vision Encoder (ViT + 2D M-RoPE + HMMA.884 Attention)
 int qd_vit_bf16_to_fp16(QdRuntimeHandle* rt, int gpu_slot, const void* src_bf16, void* dst_fp16, size_t n);
 int qd_vit_layernorm_f32(QdRuntimeHandle* rt, int gpu_slot, const float* x, const float* w, const float* b, float* y, int M, int D, float eps);
-int qd_vit_gelu_f32(QdRuntimeHandle* rt, int gpu_slot, float* x, size_t n);
 int qd_vit_add_residual_f32(QdRuntimeHandle* rt, int gpu_slot, float* dst, const float* src, size_t n);
 int qd_vit_linear_fp16_f32(QdRuntimeHandle* rt, int gpu_slot, const void* w_fp16, const float* bias_f32, const float* x_f32, float* y_f32, int M, int N, int K);
 int qd_vit_linear_fused_fp16_f32(QdRuntimeHandle* rt, int gpu_slot, const void* w_fp16, const float* bias_f32, const float* x_f32, float* y_f32, float* res_dst_f32, int apply_gelu, int M, int N, int K);
@@ -1185,23 +1142,6 @@ int qd_hy41_hc_init_f32(
     QdRuntimeHandle* rt, int gpu_slot,
     const float* embd, float* h4, int M, int hc, int H
 );
-int qd_hy41_hc_pre_reduce_f32(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const float* h4,      // [M, hc, H]
-    const float* mixes,   // [M, 2*hc]
-    const float* hc_scale,// [2]
-    const float* hc_base, // [2*hc]
-    float* cur_out,       // [M, H]
-    float* post_out,      // [M, hc]
-    int M, int hc, int H, float hc_eps, float hc_mag
-);
-int qd_hy41_hc_post_add_f32(
-    QdRuntimeHandle* rt, int gpu_slot,
-    float* h4,            // [M, hc, H] in-place
-    const float* sub_out, // [M, H]
-    const float* post,    // [M, hc]
-    int M, int hc, int H
-);
 int qd_hy41_hc_head_reduce_f32(
     QdRuntimeHandle* rt, int gpu_slot,
     const float* h4,      // [M, hc, H]
@@ -1289,25 +1229,6 @@ int qd_hy41_sigmoid_mul_f32(
 );
 
 // DSA 4-way K-Pool Indexer: write [iv; ig] to cache + pool-select Top-K cells when seq_len > top_k
-int qd_hy41_indexer_write_fp16(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const float* iv, const float* ig,
-    void* lid_cache_fp16,      // [cap, 2 * idx_dim] FP16
-    const int32_t* pos_gpu,
-    int M, int idx_dim
-);
-int qd_hy41_indexer_select_f32(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const float* iq_raw,       // [M, idx_heads * idx_dim]
-    const float* iweights,     // [M, idx_heads]
-    const void* lid_cache_fp16,// [cap, 2 * idx_dim] FP16
-    const float* kpool_ape,    // [kpool, idx_dim]
-    const float* comp_norm_w,  // [idx_dim]
-    const int32_t* pos_gpu,    // [M]
-    int32_t* sel_out,          // [M, top_k]
-    int M, int total_kv, int idx_heads, int idx_dim, int rot, int kpool, int top_k,
-    float rms_eps, float freq_base
-);
 
 // LatentMoE (512E Top-16 Sigmoid+Bias, swiglu_clamp=10.0, Dual-V100 EP=2)
 int qd_hy41_moe_router_top16_f32(
@@ -1426,13 +1347,6 @@ int qd_hy41_mla_attn_batch_f32(
     int B, int n_head, int kv_rank, int rot, float kq_scale,
     int is_swa, int swa_window
 );
-int qd_hy41_indexer_write_batch_fp16(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const float* iv, const float* ig,
-    QdSlotPtrs8 lid_caches_fp16,
-    const int32_t* pos_gpu,
-    int B, int idx_dim
-);
 
 // 4. Native SigLIP2 Bidirectional ViT MHA (pure Volta cuBLAS HMMA.884!) & Spatial 2x2 Merge
 int qd_hy41_vit_mha_bidir(
@@ -1483,11 +1397,6 @@ int qd_hy41_mla_attn_batch_spec_f32(
     const int32_t* pos_gpu, float* out_latent,
     int B, int S, int n_head, int kv_rank, int rot, float kq_scale,
     int is_swa, int swa_window
-);
-int qd_hy41_indexer_write_batch_spec_fp16(
-    QdRuntimeHandle* rt, int gpu_slot,
-    const float* iv, const float* ig, QdSlotPtrs8 lid_caches_fp16,
-    const int32_t* pos_gpu, int B, int S, int idx_dim
 );
 // v17.0 Zero-CPU-Sync Fused DFly2.1 Logit-Correction Add + Online Softmax-Top1 Confidence + Exact Gumbel-Max (T>0) / Argmax (T=0)
 int qd_hy41_dfly2_add_argmax_to_i32(

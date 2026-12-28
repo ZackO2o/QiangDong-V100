@@ -756,15 +756,6 @@ qd_broadcast_emb_to_h4_f32_kernel(
     }
 }
 
-// ---- 5. Layer-1 PLE N-Gram Injection ----
-__global__ void __launch_bounds__(256)
-qd_ple_inject_kernel(float* __restrict__ hidden, const float* __restrict__ ple_emb, const float* __restrict__ gate_scale, int M, int H) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= M * H) return;
-    float s = gate_scale ? gate_scale[idx % H] : 1.0f;
-    hidden[idx] = fmaf(s, ple_emb[idx], hidden[idx]);
-}
-
 // ---- 6. GDN Causal Conv1D (EXACT GGML layout: ne0=4 fast -> w[k + 4 * c]!) + SiLU ----
 __global__ void __launch_bounds__(256)
 qd_gdn_conv1d_silu_kernel(
@@ -2488,13 +2479,6 @@ int qd_broadcast_emb_to_h4_f32(QdRuntimeHandle* rt, int gpu_slot, const float* e
     cudaSetDevice(rt->gpu_ids[gpu_slot]);
     int n = M * H;
     qd_broadcast_emb_to_h4_f32_kernel<<<(n + 255) / 256, 256, 0, rt->compute_streams[gpu_slot]>>>(emb, h4_out, M, hc, H);
-    return (int)cudaGetLastError();
-}
-
-int qd_ple_inject(QdRuntimeHandle* rt, int gpu_slot, float* hidden, const float* ple_emb, const float* gate_scale, int M, int H) {
-    cudaSetDevice(rt->gpu_ids[gpu_slot]);
-    int n = M * H;
-    qd_ple_inject_kernel<<<(n + 255) / 256, 256, 0, rt->compute_streams[gpu_slot]>>>(hidden, ple_emb, gate_scale, M, H);
     return (int)cudaGetLastError();
 }
 
