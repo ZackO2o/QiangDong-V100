@@ -67,8 +67,11 @@ void  qd_free_gpu(QdRuntimeHandle* rt, int gpu_slot, void* ptr);
 void* qd_malloc_pinned(size_t bytes);
 void  qd_free_pinned(void* ptr);
 int   qd_memcpy_h2d(QdRuntimeHandle* rt, int gpu_slot, void* dst_gpu, const void* src_host, size_t bytes, int async_dma);
+int   qd_memcpy_h2d_nosync(QdRuntimeHandle* rt, int gpu_slot, void* dst_gpu, const void* src_host, size_t bytes);
 int   qd_memcpy_d2h(QdRuntimeHandle* rt, int gpu_slot, void* dst_host, const void* src_gpu, size_t bytes);
+int   qd_memcpy_d2h_nosync(QdRuntimeHandle* rt, int gpu_slot, void* dst_host, const void* src_gpu, size_t bytes);
 int   qd_memcpy_d2d(QdRuntimeHandle* rt, int gpu_slot, void* dst_gpu, const void* src_gpu, size_t bytes);
+int   qd_qsa_split_norm_rope(QdRuntimeHandle* rt, int gpu_slot, const float* q_full, float* q_out, float* gate_out, float* k, const float* q_norm_w, const float* k_norm_w, const int32_t* pos, int M, int n_heads, int n_kv_heads, int head_dim, int rope_dim, float freq_base, float eps);
 int   qd_memset_gpu(QdRuntimeHandle* rt, int gpu_slot, void* dst_gpu, int value, size_t bytes);
 
 // ---- Core Quantized Linear (Auto-Dispatches sm_70 Warp-GEMV for M<16, Volta WMMA.884 Tiled GEMM for M>=16!) ----
@@ -163,6 +166,54 @@ int qd_gr_inject_norm_q8_m1(
     const float* w_norm,     // [4, H]
     float* xn_out,           // [4, H]
     int hc, int H, float eps, int write_q8
+);
+
+// Fused Multi-Token GR: Optional prev_inj_part + gr_inject_add + Per-Stream RMSNorm + Q8_1 Quantize + Next hc_inject Partials!
+int qd_gr_inject_norm_q8_inj_mt(
+    QdRuntimeHandle* rt, int gpu_slot,
+    float* h4,                  // [M, 4, H]
+    const float* sub_out,       // [M, H] or NULL
+    const float* prev_inj,      // [M, 4] or [M, 4, 4] (if prev_inj_is_part != 0) or NULL
+    const float* w_norm,        // [4, H]
+    const float* next_w_inj,    // [4, 4*H] F32 or NULL
+    float* xn_out,              // [M, 4, H]
+    float* next_inj_part_out,   // [M, 4, 4] or NULL
+    int M, int hc, int H, float eps, int write_q8, int prev_inj_is_part
+);
+int qd_gr_inject_add_part_f32(
+    QdRuntimeHandle* rt, int gpu_slot,
+    float* h4,
+    const float* sub_out,
+    const float* inject_part,   // [M, 4, 4] deterministic partials
+    int M, int hc, int H
+);
+int qd_qsa_apply_sigmoid_gate_q8(
+    QdRuntimeHandle* rt, int gpu_slot,
+    float* attn_out,
+    const float* gate,
+    int n
+);
+int qd_gr_up_gated_mean_mt_q8_soa_ex(
+    QdRuntimeHandle* rt, int gpu_slot,
+    const void* w_up_q8_soa,
+    const float* gr_lo_in,
+    const float* xn,
+    float* hidden_out,
+    int M, int hc, int H, int K, int write_q8
+);
+int qd_moe_hot_grouped_from_router(
+    QdRuntimeHandle* rt, int gpu_slot,
+    const float* router_logits_gpu,
+    const void* const* exp_gate_ptrs_gpu,
+    const void* const* exp_up_ptrs_gpu,
+    const void* const* exp_down_ptrs_gpu,
+    const uint8_t* exp_gpu_slot_gpu,
+    int target_gpu,
+    int gate_dtype, int down_dtype,
+    const float* x_gpu,
+    float* act_gpu,
+    float* accum_gpu,
+    int M, int E, int K_used, int H, int FFN
 );
 
 // Per-Layer CUDA Graph Capture & Replay (collapses ~1,200 M=1 launches/tok -> ~72!)
@@ -591,6 +642,10 @@ typedef struct QdSlotLens8 {
     int32_t v[8];
 } QdSlotLens8;
 
+typedef struct QdSlotLens16 {
+    int32_t v[16];
+} QdSlotLens16;
+
 // Value-passed 16-pointer table for Batched Speculative GDN snapshots (B<=4 users x K<=4 snaps = 16!)
 typedef struct QdSlotPtrs16 {
     void* p[16];
@@ -765,22 +820,22 @@ int qd_moe_hot_m1_iq(
 // v10.0 Single-Plan Grouped Multi-Token (M <= 20, up to 200 entries) Fused Hot-MoE (4 launches total per GPU per layer!):
 // Reads every shared expert ONCE across all hitting tokens, 0 gather/scatter, 0 atomics!
 typedef struct QdGroupedMoEPlan {
-    int num_jobs;              // unique hot experts on this GPU (<= 200)
-    int num_entries;           // total (expert, token) assignments (<= 200)
-    int M;                     // tokens in verify/batch window (1..20)
+    int num_jobs;              // unique hot experts on this GPU (<= 680)
+    int num_entries;           // total (expert, token) assignments (<= 680)
+    int M;                     // tokens in verify/batch window (1..68)
     int num_c1;                // compacted cnt==1 jobs at [0..num_c1), cnt>=2 at [num_c1..num_jobs)
-    const void* gate_ptrs[200];
-    const void* up_ptrs[200];
-    const void* down_ptrs[200];
-    int32_t job_off[200];      // start offset into entry_tok for job j
-    int32_t job_cnt[200];      // number of tokens hitting job j (1..20)
-    int32_t entry_tok[200];    // token index (0..M-1) for flat entry e
-    float   entry_scale[200];  // router weight for flat entry e
+    const void* gate_ptrs[680];
+    const void* up_ptrs[680];
+    const void* down_ptrs[680];
+    int32_t job_off[680];      // start offset into entry_tok for job j
+    int32_t job_cnt[680];      // number of tokens hitting job j (1..68)
+    int32_t entry_tok[680];    // token index (0..M-1) for flat entry e
+    float   entry_scale[680];  // router weight for flat entry e
     // Per-token reverse map for Q2_0 / Q5_1 Down+Accum
-    int32_t tok_cnt[20];
-    const void* tok_down_ptrs[20][10];
-    int32_t tok_act_idx[20][10];
-    float   tok_scales[20][10];
+    int32_t tok_cnt[68];
+    const void* tok_down_ptrs[68][10];
+    int32_t tok_act_idx[68][10];
+    float   tok_scales[68][10];
 } QdGroupedMoEPlan;
 
 int qd_moe_hot_grouped(
@@ -902,22 +957,22 @@ int qd_argmax_top2_prob_batch_readback(
     uint32_t* out_idx2_host, float* out_prob2_host
 );
 
-// v10.0 Pass #17/#21: TreeWY Dynamic Confidence Speculative Tree Metadata (152 bytes, GPU-resident for CUDA Graphs!)
+// v1.0.0: 12-Node TreeWY Dynamic Confidence Speculative Tree Metadata (GPU-resident for CUDA Graphs!)
 typedef struct QdTreeMeta {
-    int32_t parents[8];   // parents[0] = -1, parents[m] in 0..m-1
-    int32_t anc_masks[8]; // bit dt set iff tree node dt (0..tree_len-1) is an ancestor of query m (incl. self)
-    int32_t kv_slots[8];  // KV cache write position for query m
-    int32_t rope_pos[8];  // RoPE position for query m
-    int32_t tree_base;    // base KV position of tree root (for graphed MTP tree attention)
-    int32_t tree_len;     // active tree KV length (1..8)
-    int32_t r_src[2];     // parent residual index (-1 = d_r_root, >=0 = d_r_tree[idx])
-    int32_t r_dst[2];     // destination residual index in d_r_tree
+    int32_t parents[12];   // parents[0] = -1, parents[m] in 0..m-1
+    int32_t anc_masks[12]; // bit dt set iff tree node dt (0..tree_len-1) is an ancestor of query m (incl. self)
+    int32_t kv_slots[12];  // KV cache write position for query m
+    int32_t rope_pos[12];  // RoPE position for query m
+    int32_t tree_base;     // base KV position of tree root (for graphed MTP tree attention)
+    int32_t tree_len;      // active tree KV length (1..12)
+    int32_t r_src[2];      // parent residual index (-1 = d_r_root, >=0 = d_r_tree[idx])
+    int32_t r_dst[2];      // destination residual index in d_r_tree
 } QdTreeMeta;
 
 int qd_gdn_conv1d_silu_tree(
     QdRuntimeHandle* rt, int gpu_slot,
     const float* qkv_in, const float* conv_w,
-    float* conv_state, QdSlotPtrs8 conv_snaps,
+    float* conv_state, QdSlotPtrs16 conv_snaps,
     const QdTreeMeta* d_meta,
     float* qkv_out, int M, int C
 );
@@ -925,7 +980,7 @@ int qd_gdn_recurrent_step_tree(
     QdRuntimeHandle* rt, int gpu_slot,
     const float* qkv, const float* alpha_raw, const float* beta_raw, const float* gate_in,
     const float* ssm_a, const float* ssm_dt_bias, const float* ssm_norm_w,
-    float* ssm_state, QdSlotPtrs8 ssm_snaps,
+    float* ssm_state, QdSlotPtrs16 ssm_snaps,
     const QdTreeMeta* d_meta,
     float* out, int M, int num_heads, int head_dim, int qk_groups, float eps
 );
@@ -939,7 +994,7 @@ int qd_qsa_tree_attn(
 int qd_q8_kv_compact_rows(
     QdRuntimeHandle* rt, int gpu_slot,
     void* k_cache_q8, void* v_cache_q8,
-    int start_pos, QdSlotLens8 src_offsets, int count,
+    int start_pos, QdSlotLens16 src_offsets, int count,
     int n_kv_heads, int head_dim
 );
 
@@ -1047,13 +1102,17 @@ int qd_gdn_recurrent_step_tree_f16s(
     QdRuntimeHandle* rt, int gpu_slot,
     const float* qkv, const float* alpha_raw, const float* beta_raw, const float* gate_in,
     const float* ssm_a, const float* ssm_dt_bias, const float* ssm_norm_w,
-    float* ssm_state, QdSlotPtrs8 ssm_snaps_f16,
+    float* ssm_state, QdSlotPtrs16 ssm_snaps_f16,
     const QdTreeMeta* d_meta,
     float* out, int M, int num_heads, int head_dim, int qk_groups, float eps
 );
 int qd_unpack_f16_to_f32_bulk(
     QdRuntimeHandle* rt, int gpu_slot,
     const void* src_f16, float* dst_f32, size_t count
+);
+int qd_pack_f32_to_f16_bulk(
+    QdRuntimeHandle* rt, int gpu_slot,
+    const float* src_f32, void* dst_f16, size_t count
 );
 int qd_mtp_tree_gather_r(
     QdRuntimeHandle* rt, int gpu_slot,

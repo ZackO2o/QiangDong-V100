@@ -15,7 +15,7 @@ use qd_core::{
     SamplingParams, TensorDType,
 };
 use qd_io::{ControlVectorData, GgufArchive};
-use qd_kernels::{CudaRuntime, NumaColdPool, QdColdGpuScratch, QdGroupedMoEPlan, QdHotJob, QdM1HotBatch, QdPrefetchColdBuffers, QdSlotLens8, QdSlotPtrs8, QdTreeMeta};
+use qd_kernels::{CudaRuntime, NumaColdPool, QdColdGpuScratch, QdGroupedMoEPlan, QdHotJob, QdM1HotBatch, QdPrefetchColdBuffers, QdSlotLens16, QdSlotPtrs16, QdSlotPtrs8, QdTreeMeta};
 use qd_spec::{sample_gumbel_max, AutoDraftWidth, GuardAction, PromptLookupIndex, SpecMem, SuffixAutomaton, ThinkingGuard};
 use qd_tokenizer::{BpeTokenizer, SteeringAutoShield, StreamUtf8Decoder};
 use std::ffi::c_void;
@@ -1607,8 +1607,8 @@ impl QiangDongEngine {
         self.rt.linear_forward_ex(0, alpha_w.ptr, alpha_w.dtype, self.d_hidden, self.d_k, m, self.cfg.ssm_time_step_rank, h, 1.0, false, can_reuse_x(gate_w.dtype, alpha_w.dtype, m))?;
         self.rt.linear_forward_ex(0, beta_w.ptr, beta_w.dtype, self.d_hidden, self.d_v, m, self.cfg.ssm_time_step_rank, h, 1.0, false, can_reuse_x(alpha_w.dtype, beta_w.dtype, m))?;
         if save_snaps && m >= 2 {
-            let mut conv_snaps = QdSlotPtrs8 { p: [std::ptr::null_mut(); 8] };
-            let mut ssm_snaps  = QdSlotPtrs8 { p: [std::ptr::null_mut(); 8] };
+            let mut conv_snaps = QdSlotPtrs16 { p: [std::ptr::null_mut(); 16] };
+            let mut ssm_snaps  = QdSlotPtrs16 { p: [std::ptr::null_mut(); 16] };
             for ts_i in 0..(m - 1) {
                 conv_snaps.p[ts_i] = self.gdn_step_conv_snap[ts_i][gi] as *mut c_void;
                 ssm_snaps.p[ts_i]  = self.gdn_step_ssm_snap[ts_i][gi] as *mut c_void;
@@ -2484,8 +2484,8 @@ impl QiangDongEngine {
 
                     let save_step_snaps = is_spec_verify;
                     if save_step_snaps {
-                        let mut conv_snaps = QdSlotPtrs8 { p: [std::ptr::null_mut(); 8] };
-                        let mut ssm_snaps  = QdSlotPtrs8 { p: [std::ptr::null_mut(); 8] };
+                        let mut conv_snaps = QdSlotPtrs16 { p: [std::ptr::null_mut(); 16] };
+                        let mut ssm_snaps  = QdSlotPtrs16 { p: [std::ptr::null_mut(); 16] };
                         for ts_i in 0..(m - 1) {
                             conv_snaps.p[ts_i] = self.gdn_step_conv_snap[ts_i][gi] as *mut c_void;
                             ssm_snaps.p[ts_i]  = self.gdn_step_ssm_snap[ts_i][gi] as *mut c_void;
@@ -3806,9 +3806,10 @@ impl QiangDongEngine {
                             pld_bypassed_mtp = true;
                             let mut t = DraftTree {
                                 tokens: Vec::with_capacity(pld_len + 1),
-                                parents: [-1; 8],
-                                depths: [0; 8],
-                                anc_masks: [0; 8],
+                                parents: [-1; 12],
+                                depths: [0; 12],
+                                anc_masks: [0; 12],
+                                cum_p: [1.0; 12],
                             };
                             t.tokens.push(cur_tok);
                             t.anc_masks[0] = 1;
@@ -3856,8 +3857,8 @@ impl QiangDongEngine {
                         let mut tm = QdTreeMeta {
                             parents: tree.parents,
                             anc_masks: tree.anc_masks,
-                            kv_slots: [0; 8],
-                            rope_pos: [0; 8],
+                            kv_slots: [0; 12],
+                            rope_pos: [0; 12],
                             tree_base: step_pos as i32,
                             tree_len: n_b as i32,
                             r_src: [-1; 2],
@@ -3920,7 +3921,7 @@ impl QiangDongEngine {
                         }
                         // Exact QSA Q8_0 KV compaction (12 us across all 12 QSA layers if branch jumped!)
                         if path.iter().enumerate().any(|(j, &nid)| nid != j) {
-                            let mut src_offs = QdSlotLens8 { v: [0; 8] };
+                            let mut src_offs = QdSlotLens16 { v: [0; 16] };
                             for (j, &nid) in path.iter().enumerate() {
                                 src_offs.v[j] = nid as i32;
                             }

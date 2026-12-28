@@ -340,12 +340,26 @@ int qd_memcpy_h2d(QdRuntimeHandle* rt, int gpu_slot, void* dst_gpu, const void* 
     return (int)cudaStreamSynchronize(rt->compute_streams[gpu_slot]);
 }
 
+int qd_memcpy_h2d_nosync(QdRuntimeHandle* rt, int gpu_slot, void* dst_gpu, const void* src_host, size_t bytes) {
+    if (!rt || gpu_slot < 0 || gpu_slot >= rt->num_gpus) return -1;
+    if (bytes == 0) return 0;
+    cudaSetDevice(rt->gpu_ids[gpu_slot]);
+    return (int)cudaMemcpyAsync(dst_gpu, src_host, bytes, cudaMemcpyHostToDevice, rt->compute_streams[gpu_slot]);
+}
+
 int qd_memcpy_d2h(QdRuntimeHandle* rt, int gpu_slot, void* dst_host, const void* src_gpu, size_t bytes) {
     if (!rt || gpu_slot < 0 || gpu_slot >= rt->num_gpus) return -1;
     cudaSetDevice(rt->gpu_ids[gpu_slot]);
     cudaError_t e = cudaMemcpyAsync(dst_host, src_gpu, bytes, cudaMemcpyDeviceToHost, rt->compute_streams[gpu_slot]);
     if (e != cudaSuccess) return (int)e;
     return (int)cudaStreamSynchronize(rt->compute_streams[gpu_slot]);
+}
+
+int qd_memcpy_d2h_nosync(QdRuntimeHandle* rt, int gpu_slot, void* dst_host, const void* src_gpu, size_t bytes) {
+    if (!rt || gpu_slot < 0 || gpu_slot >= rt->num_gpus) return -1;
+    if (bytes == 0) return 0;
+    cudaSetDevice(rt->gpu_ids[gpu_slot]);
+    return (int)cudaMemcpyAsync(dst_host, src_gpu, bytes, cudaMemcpyDeviceToHost, rt->compute_streams[gpu_slot]);
 }
 
 int qd_memcpy_d2d(QdRuntimeHandle* rt, int gpu_slot, void* dst_gpu, const void* src_gpu, size_t bytes) {

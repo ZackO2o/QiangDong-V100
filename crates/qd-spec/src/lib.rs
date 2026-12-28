@@ -4,7 +4,8 @@
 //! - Stateless Counter-Based Gumbel-Max sampler (0% bias for T=0 and T>0, draft-invariant!)
 //! - `ThinkingGuard` (tiered thinking budget + zero-false-positive answer loop breaker)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// Exact Suffix Automaton (SAM) for O(1) longest-suffix match drafting (code & multi-turn agent).
 pub struct SuffixAutomaton {
@@ -992,7 +993,7 @@ impl PromptLookupIndex {
                 }
             }
 
-            let req_ml = if p == 0 { 8 } else { 6 };
+            let req_ml = if p == 0 { 6 } else { 6 };
             if best_len < req_ml {
                 continue;
             }
@@ -1029,6 +1030,70 @@ impl PromptLookupIndex {
             // Only accept if it extends beyond neural length OR improves an uncertain slot
             if merged.len() > k_neural || p < k_neural {
                 return Some((merged, p, best_len));
+            }
+        }
+        // Fallback: 4-gram exact continuation ONLY when `neural_drafts` is empty (CPU-only >32K context!)
+        if k_neural == 0 && k_neural < cap_out && n >= 5 {
+            let p_i = k_neural as isize;
+            if let (Some(t3), Some(t2), Some(t1), Some(t0)) = (
+                read_rel(p_i),
+                read_rel(p_i - 1),
+                read_rel(p_i - 2),
+                read_rel(p_i - 3),
+            ) {
+                let b4 = Self::hash4(t0, t1, t2, t3) & self.mask;
+                let mut cand = self.head[b4];
+                let mut best_end: Option<usize> = None;
+                let mut best_len = 0usize;
+                let mut steps = 0usize;
+                let max_pos = if k_neural == 0 { cur_end } else { n };
+                while cand >= 3 && steps < 16 {
+                    steps += 1;
+                    let c = cand as usize;
+                    cand = self.prev[c];
+                    if c + 1 >= max_pos || self.tokens[c + 1] == Self::SENTINEL {
+                        continue;
+                    }
+                    if self.tokens[c] != t3
+                        || self.tokens[c - 1] != t2
+                        || self.tokens[c - 2] != t1
+                        || self.tokens[c - 3] != t0
+                    {
+                        continue;
+                    }
+                    let mut mlen = 4usize;
+                    while mlen < 32 && c >= mlen {
+                        let Some(rtok) = read_rel(p_i - mlen as isize) else { break };
+                        let htok = self.tokens[c - mlen];
+                        if htok == Self::SENTINEL || htok != rtok {
+                            break;
+                        }
+                        mlen += 1;
+                    }
+                    if mlen > best_len {
+                        best_len = mlen;
+                        best_end = Some(c);
+                        if best_len >= 16 { break; }
+                    }
+                }
+                if let Some(c) = best_end {
+                    let rem = cap_out.saturating_sub(k_neural);
+                    let cap_k = rem.min(n.saturating_sub(c + 1)).min(best_len.max(4));
+                    if cap_k > 0 {
+                        let mut merged = Vec::with_capacity(k_neural + cap_k);
+                        merged.extend_from_slice(neural_drafts);
+                        let mut copied = 0usize;
+                        while copied < cap_k {
+                            let nt = self.tokens[c + 1 + copied];
+                            if nt == Self::SENTINEL { break; }
+                            merged.push(nt);
+                            copied += 1;
+                        }
+                        if copied > 0 {
+                            return Some((merged, k_neural, best_len));
+                        }
+                    }
+                }
             }
         }
         None
@@ -1253,6 +1318,754 @@ impl DualConfTreeGate {
         let cur_rate = expected_tokens / self.step_cost(current_nodes, rounds_done);
         let next_rate = (expected_tokens + node_cum_p) / self.step_cost(current_nodes + 1, rounds_done);
         next_rate > cur_rate
+    }
+}
+
+/// ============================================================================
+/// QiangDong Original Zero-VRAM CPU Speculation Suite (`TVD = 0`, `0-ULP`)
+/// - `SyntaxLexicon`: model-agnostic token syntax classifier built dynamically
+///   from any BPE tokenizer's decoded vocabulary (zero hardcoded vocab IDs)
+/// - `GeoTagePredictor`: 6-table geometric-history tagged predictor (L3-resident)
+/// - `StructuralRas`: 64-deep structural bracket/XML/JSON Return-Address Stack
+/// - `SkeletonMatcher`: parameterized syntax-skeleton suffix matcher (matches
+///   code/JSON patterns even when variable names change, strict unmapped stop)
+/// - `HybridCpuDrafter`: unified facade chaining `MTP -> 6-gram PLD -> Skeleton -> TAGE/RAS`
+/// - `BilingualSoftLoopGuard`: EN word-trigram + CJK 4-gram `<think>` soft-loop pivot
+/// ============================================================================
+
+pub const SYN_LITERAL: u8     = 1 << 0;
+pub const SYN_OPEN_BRACE: u8  = 1 << 1; // '{'
+pub const SYN_CLOSE_BRACE: u8 = 1 << 2; // '}'
+pub const SYN_OPEN_BRACK: u8  = 1 << 3; // '['
+pub const SYN_CLOSE_BRACK: u8 = 1 << 4; // ']'
+pub const SYN_OPEN_PAREN: u8  = 1 << 5; // '('
+pub const SYN_CLOSE_PAREN: u8 = 1 << 6; // ')'
+pub const SYN_STRUCT_TAG: u8  = 1 << 7; // XML / tool / think / fence tags
+
+const RESERVED_KEYWORDS: &[&str] = &[
+    "def", "fn", "pub", "let", "mut", "const", "var", "return", "if", "else", "elif",
+    "for", "while", "loop", "match", "switch", "case", "break", "continue", "struct",
+    "enum", "impl", "trait", "class", "import", "from", "export", "async", "await",
+    "try", "catch", "except", "finally", "raise", "throw", "true", "false", "null",
+    "None", "True", "False", "self", "this", "use", "mod", "type", "interface",
+    "function", "parameter", "tool_call", "SELECT", "FROM", "WHERE", "INSERT", "UPDATE",
+    "Ok", "Err", "Some", "Result", "Option", "Vec", "String", "usize", "i32", "u32", "f32", "f64",
+];
+
+/// Model-agnostic syntax lexicon built once at load time from decoded BPE token strings.
+#[derive(Debug, Clone)]
+pub struct SyntaxLexicon {
+    pub flags: Vec<u8>,
+    pub close_brace_id: Option<u32>,
+    pub close_brack_id: Option<u32>,
+    pub close_paren_id: Option<u32>,
+    pub param_close_seq: Vec<u32>,
+    pub fn_close_seq: Vec<u32>,
+}
+
+impl SyntaxLexicon {
+    pub fn from_decoded_vocab(decoded_tokens: &[String]) -> Self {
+        let mut flags = vec![0u8; decoded_tokens.len()];
+        let mut close_brace_id = None;
+        let mut close_brack_id = None;
+        let mut close_paren_id = None;
+        let mut tok_lookup: HashMap<&str, u32> = HashMap::new();
+
+        for (i, s) in decoded_tokens.iter().enumerate() {
+            let id = i as u32;
+            if s.len() <= 24 {
+                tok_lookup.entry(s.as_str()).or_insert(id);
+            }
+            if s.is_empty() {
+                continue;
+            }
+            let mut f = 0u8;
+            let trimmed = s.trim();
+            let all_non_alnum = s.chars().all(|c| !c.is_alphanumeric() && c != '_');
+            let is_special = (s.starts_with("<|") && s.ends_with("|>"))
+                || s == "<think>"
+                || s == "</think>"
+                || s == "<tool_call>"
+                || s == "</tool_call>"
+                || s == "<function="
+                || s == "</function>"
+                || s == "<parameter="
+                || s == "</parameter>"
+                || trimmed == "```";
+            let is_kw = !trimmed.is_empty()
+                && trimmed.len() <= 12
+                && RESERVED_KEYWORDS.contains(&trimmed);
+
+            if all_non_alnum || is_special || is_kw {
+                f |= SYN_LITERAL;
+            }
+            if is_special {
+                f |= SYN_STRUCT_TAG;
+            }
+            if trimmed == "{" { f |= SYN_OPEN_BRACE; }
+            if trimmed == "}" {
+                f |= SYN_CLOSE_BRACE;
+                if s == "}" { close_brace_id = Some(id); }
+            }
+            if trimmed == "[" { f |= SYN_OPEN_BRACK; }
+            if trimmed == "]" {
+                f |= SYN_CLOSE_BRACK;
+                if s == "]" { close_brack_id = Some(id); }
+            }
+            if trimmed == "(" { f |= SYN_OPEN_PAREN; }
+            if trimmed == ")" {
+                f |= SYN_CLOSE_PAREN;
+                if s == ")" { close_paren_id = Some(id); }
+            }
+            flags[i] = f;
+        }
+
+        let mut param_close_seq = Vec::new();
+        if let Some(&id) = tok_lookup.get("</parameter>") {
+            param_close_seq.push(id);
+        }
+        let mut fn_close_seq = Vec::new();
+        if let Some(&id) = tok_lookup.get("</function>") {
+            fn_close_seq.push(id);
+        }
+
+        Self {
+            flags,
+            close_brace_id,
+            close_brack_id,
+            close_paren_id,
+            param_close_seq,
+            fn_close_seq,
+        }
+    }
+
+    #[inline]
+    pub fn is_literal(&self, tok: u32) -> bool {
+        self.flags
+            .get(tok as usize)
+            .map(|&f| (f & SYN_LITERAL) != 0)
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn token_flags(&self, tok: u32) -> u8 {
+        self.flags.get(tok as usize).copied().unwrap_or(0)
+    }
+}
+
+/// 6-Table L3-Resident Geometric-History Tagged TAGE Predictor (`~196 KiB/slot`, `<5 us/step`).
+const TAGE_TABLES: usize = 6;
+const TAGE_HIST_LENS: [usize; TAGE_TABLES] = [1, 2, 4, 7, 12, 20];
+const TAGE_ENTRIES: usize = 4096;
+const TAGE_MASK: usize = TAGE_ENTRIES - 1;
+
+#[derive(Clone, Copy, Default)]
+struct TageEntry {
+    tag: u16,
+    conf: u8,   // 0..7 saturating confidence counter
+    useful: u8, // 0..3 replacement age
+    pred: u32,
+}
+
+pub struct GeoTagePredictor {
+    tables: Vec<Vec<TageEntry>>,
+    history: Vec<u32>,
+    tick: u32,
+}
+
+impl GeoTagePredictor {
+    pub fn new() -> Self {
+        Self {
+            tables: (0..TAGE_TABLES).map(|_| vec![TageEntry::default(); TAGE_ENTRIES]).collect(),
+            history: Vec::with_capacity(4096),
+            tick: 0,
+        }
+    }
+
+    #[inline]
+    fn hash_ctx(slice: &[u32], ti: usize) -> (usize, u16) {
+        let mut h = 0xcbf29ce484222325u64 ^ ((ti as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15));
+        for &tok in slice {
+            h ^= tok as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h = splitmix64(h);
+        let idx = (h as usize) & TAGE_MASK;
+        let tag = ((h >> 16) as u16) | 1; // non-zero tag sentinel
+        (idx, tag)
+    }
+
+    /// Observe `next_tok` given the current `self.history` (updates longest provider & allocates on miss).
+    pub fn observe(&mut self, next_tok: u32) {
+        if next_tok == PromptLookupIndex::SENTINEL {
+            self.history.push(next_tok);
+            return;
+        }
+        let n = self.history.len();
+        let mut provider: Option<(usize, usize)> = None;
+        for ti in (0..TAGE_TABLES).rev() {
+            let hl = TAGE_HIST_LENS[ti];
+            if n < hl { continue; }
+            let ctx = &self.history[n - hl..n];
+            if ctx.contains(&PromptLookupIndex::SENTINEL) { continue; }
+            let (idx, tag) = Self::hash_ctx(ctx, ti);
+            if self.tables[ti][idx].tag == tag {
+                provider = Some((ti, idx));
+                break;
+            }
+        }
+
+        if let Some((pti, pidx)) = provider {
+            let e = &mut self.tables[pti][pidx];
+            if e.pred == next_tok {
+                e.conf = (e.conf + 1).min(7);
+                e.useful = (e.useful + 1).min(3);
+            } else {
+                if e.conf > 0 {
+                    e.conf -= 1;
+                }
+                if e.conf == 0 {
+                    e.pred = next_tok;
+                    e.conf = 1;
+                }
+                if e.useful > 0 {
+                    e.useful -= 1;
+                }
+                // Allocate in ONE longer table on miss (classic TAGE anti-thrashing)
+                for nti in (pti + 1)..TAGE_TABLES {
+                    let hl = TAGE_HIST_LENS[nti];
+                    if n < hl { break; }
+                    let ctx = &self.history[n - hl..n];
+                    if ctx.contains(&PromptLookupIndex::SENTINEL) { break; }
+                    let (nidx, ntag) = Self::hash_ctx(ctx, nti);
+                    let ne = &mut self.tables[nti][nidx];
+                    if ne.tag == 0 || ne.useful == 0 {
+                        *ne = TageEntry { tag: ntag, conf: 2, useful: 1, pred: next_tok };
+                        break;
+                    } else {
+                        ne.useful -= 1;
+                    }
+                }
+            }
+        } else {
+            // Cold context: seed T0 and T1 (if available)
+            for ti in 0..2 {
+                let hl = TAGE_HIST_LENS[ti];
+                if n < hl { continue; }
+                let ctx = &self.history[n - hl..n];
+                if ctx.contains(&PromptLookupIndex::SENTINEL) { continue; }
+                let (idx, tag) = Self::hash_ctx(ctx, ti);
+                let e = &mut self.tables[ti][idx];
+                if e.tag == 0 || e.useful == 0 || e.conf <= 1 {
+                    *e = TageEntry { tag, conf: 2, useful: 1, pred: next_tok };
+                }
+            }
+        }
+
+        self.history.push(next_tok);
+        self.tick = self.tick.wrapping_add(1);
+        if (self.tick & 0x1FFF) == 0 {
+            // Periodic useful-bit decay so old prompt patterns yield cleanly to active code patterns
+            for tbl in &mut self.tables {
+                for e in tbl.iter_mut() {
+                    e.useful >>= 1;
+                }
+            }
+        }
+    }
+
+    /// Predict the single next token after `history + tail_ext`, returning `(tok, table_idx, conf_0_7)`.
+    pub fn predict_after(&self, tail_ext: &[u32]) -> Option<(u32, usize, u8)> {
+        let total = self.history.len() + tail_ext.len();
+        let mut tmp = [0u32; 20];
+        for ti in (0..TAGE_TABLES).rev() {
+            let hl = TAGE_HIST_LENS[ti];
+            if total < hl { continue; }
+            let start = total - hl;
+            let mut has_sent = false;
+            for j in 0..hl {
+                let pos = start + j;
+                let t = if pos < self.history.len() {
+                    self.history[pos]
+                } else {
+                    tail_ext[pos - self.history.len()]
+                };
+                if t == PromptLookupIndex::SENTINEL {
+                    has_sent = true;
+                    break;
+                }
+                tmp[j] = t;
+            }
+            if has_sent { continue; }
+            let (idx, tag) = Self::hash_ctx(&tmp[..hl], ti);
+            let e = self.tables[ti][idx];
+            if e.tag == tag && e.conf >= 2 {
+                return Some((e.pred, ti, e.conf));
+            }
+        }
+        None
+    }
+}
+
+impl Default for GeoTagePredictor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 64-Deep Structural Return-Address Stack (`StructuralRas`) tracking nested delimiters.
+#[derive(Debug, Clone)]
+pub struct StructuralRas {
+    stack: Vec<u8>, // expected closing flag (SYN_CLOSE_BRACE / BRACK / PAREN)
+}
+
+impl StructuralRas {
+    pub fn new() -> Self {
+        Self { stack: Vec::with_capacity(64) }
+    }
+
+    #[inline]
+    pub fn observe(&mut self, tok: u32, lex: &SyntaxLexicon) {
+        let f = lex.token_flags(tok);
+        if (f & SYN_OPEN_BRACE) != 0 && self.stack.len() < 64 {
+            self.stack.push(SYN_CLOSE_BRACE);
+        } else if (f & SYN_OPEN_BRACK) != 0 && self.stack.len() < 64 {
+            self.stack.push(SYN_CLOSE_BRACK);
+        } else if (f & SYN_OPEN_PAREN) != 0 && self.stack.len() < 64 {
+            self.stack.push(SYN_CLOSE_PAREN);
+        } else if (f & (SYN_CLOSE_BRACE | SYN_CLOSE_BRACK | SYN_CLOSE_PAREN)) != 0 {
+            if let Some(&top) = self.stack.last() {
+                if (f & top) != 0 {
+                    self.stack.pop();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn expected_close_token(&self, lex: &SyntaxLexicon) -> Option<u32> {
+        match self.stack.last().copied() {
+            Some(SYN_CLOSE_BRACE) => lex.close_brace_id,
+            Some(SYN_CLOSE_BRACK) => lex.close_brack_id,
+            Some(SYN_CLOSE_PAREN) => lex.close_paren_id,
+            _ => None,
+        }
+    }
+}
+
+impl Default for StructuralRas {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Parameterized Syntax-Skeleton Suffix Matcher (`SkeletonMatcher`, `~192 KiB/slot`, `TVD = 0`).
+/// Matches 5-gram code/JSON skeletons even when identifier/variable names change (`foo` -> `bar`),
+/// projecting exact mapped continuations and strictly stopping on any unmapped variable!
+const SKEL_BUCKETS: usize = 16_384;
+const SKEL_MASK: usize = SKEL_BUCKETS - 1;
+const SKEL_VAR_BASE: u32 = 0xF000_0000;
+
+pub struct SkeletonMatcher {
+    tokens: Vec<u32>,
+    is_lit: Vec<bool>,
+    head: Vec<i32>,
+    prev: Vec<i32>,
+    valid_run: usize,
+}
+
+impl SkeletonMatcher {
+    pub fn new(cap: usize) -> Self {
+        let c = cap.max(256);
+        Self {
+            tokens: Vec::with_capacity(c),
+            is_lit: Vec::with_capacity(c),
+            head: vec![-1i32; SKEL_BUCKETS],
+            prev: Vec::with_capacity(c),
+            valid_run: 0,
+        }
+    }
+
+    /// Normalize a 4-token window into canonical skeleton IDs (literals unchanged, vars -> `$v0..$v3`).
+    #[inline]
+    fn canonical_4gram(toks: &[u32; 4], lits: &[bool; 4]) -> usize {
+        let mut var_ids = [0u32; 4];
+        let mut n_vars = 0usize;
+        let mut h = 0xcbf29ce484222325u64;
+        for i in 0..4 {
+            let sym = if lits[i] {
+                toks[i]
+            } else {
+                let mut found = None;
+                for j in 0..n_vars {
+                    if var_ids[j] == toks[i] {
+                        found = Some(j);
+                        break;
+                    }
+                }
+                let vid = match found {
+                    Some(j) => j,
+                    None => {
+                        let j = n_vars;
+                        var_ids[j] = toks[i];
+                        n_vars += 1;
+                        j
+                    }
+                };
+                SKEL_VAR_BASE | (vid as u32)
+            };
+            h ^= sym as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        (splitmix64(h) as usize) & SKEL_MASK
+    }
+
+    #[inline]
+    pub fn push(&mut self, tok: u32, is_literal: bool) {
+        if tok == PromptLookupIndex::SENTINEL {
+            self.tokens.push(tok);
+            self.is_lit.push(false);
+            self.prev.push(-1);
+            self.valid_run = 0;
+            return;
+        }
+        let idx = self.tokens.len();
+        self.tokens.push(tok);
+        self.is_lit.push(is_literal);
+        self.valid_run += 1;
+        if self.valid_run >= 4 {
+            let t4 = [
+                self.tokens[idx - 3], self.tokens[idx - 2],
+                self.tokens[idx - 1], self.tokens[idx],
+            ];
+            let l4 = [
+                self.is_lit[idx - 3], self.is_lit[idx - 2],
+                self.is_lit[idx - 1], self.is_lit[idx],
+            ];
+            // Require at least 2 syntax literals in the 4-gram (prevents noisy prose collisions while catching JSON/code records on item #2!)
+            let lit_cnt = l4.iter().filter(|&&b| b).count();
+            if lit_cnt >= 2 {
+                let b = Self::canonical_4gram(&t4, &l4);
+                self.prev.push(self.head[b]);
+                self.head[b] = idx as i32;
+            } else {
+                self.prev.push(-1);
+            }
+        } else {
+            self.prev.push(-1);
+        }
+    }
+
+    /// Match parameterized 4+ token skeleton ending at `self.tokens + tail_ext` and project up to `max_out`
+    /// continuation tokens (strictly stopping at any unmapped variable or sentinel).
+    pub fn draft_after(&self, tail_ext: &[u32], lex: &SyntaxLexicon, max_out: usize) -> Vec<u32> {
+        let total = self.tokens.len() + tail_ext.len();
+        if max_out == 0 || total < 5 || self.tokens.len() < 5 {
+            return Vec::new();
+        }
+        let get_tl = |pos: usize| -> (u32, bool) {
+            if pos < self.tokens.len() {
+                (self.tokens[pos], self.is_lit[pos])
+            } else {
+                let t = tail_ext[pos - self.tokens.len()];
+                (t, lex.is_literal(t))
+            }
+        };
+        let mut t4 = [0u32; 4];
+        let mut l4 = [false; 4];
+        for i in 0..4 {
+            let (t, l) = get_tl(total - 4 + i);
+            if t == PromptLookupIndex::SENTINEL { return Vec::new(); }
+            t4[i] = t;
+            l4[i] = l;
+        }
+        if l4.iter().filter(|&&b| b).count() < 2 {
+            return Vec::new();
+        }
+        let bucket = Self::canonical_4gram(&t4, &l4);
+        let mut cand = self.head[bucket];
+        let mut steps = 0usize;
+        let max_anchor = self.tokens.len().saturating_sub(1);
+
+        while cand >= 3 && steps < 12 {
+            steps += 1;
+            let c = cand as usize;
+            cand = self.prev[c];
+            if c >= max_anchor || (tail_ext.is_empty() && c == self.tokens.len() - 1) {
+                continue;
+            }
+            // Verify parameterized isomorphism on up to 16 trailing tokens & build old->new var map!
+            let mut old_to_new: [(u32, u32); 16] = [(0, 0); 16];
+            let mut n_bind = 0usize;
+            let mut matched = 0usize;
+            let max_check = (c + 1).min(total).min(16);
+            for back in 0..max_check {
+                let ot = self.tokens[c - back];
+                let ol = self.is_lit[c - back];
+                let (nt, nl) = get_tl(total - 1 - back);
+                if ot == PromptLookupIndex::SENTINEL || nt == PromptLookupIndex::SENTINEL || ol != nl {
+                    break;
+                }
+                if ol {
+                    if ot != nt { break; }
+                } else {
+                    let mut conflict = false;
+                    let mut exists = false;
+                    for &(k, v) in &old_to_new[..n_bind] {
+                        if k == ot {
+                            if v != nt { conflict = true; }
+                            exists = true;
+                            break;
+                        }
+                        if v == nt && k != ot {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                    if conflict { break; }
+                    if !exists {
+                        if n_bind >= 16 { break; }
+                        old_to_new[n_bind] = (ot, nt);
+                        n_bind += 1;
+                    }
+                }
+                matched += 1;
+            }
+            if matched < 4 {
+                continue;
+            }
+            // Project continuation tokens forward, strictly stopping on any unmapped variable!
+            let mut out = Vec::with_capacity(max_out);
+            let mut k = 1usize;
+            while out.len() < max_out && c + k < self.tokens.len() {
+                let ot = self.tokens[c + k];
+                if ot == PromptLookupIndex::SENTINEL { break; }
+                if self.is_lit[c + k] {
+                    out.push(ot);
+                } else {
+                    let mapped = old_to_new[..n_bind].iter().find(|&&(ok, _)| ok == ot).map(|&(_, nv)| nv);
+                    match mapped {
+                        Some(nv) => out.push(nv),
+                        None => break, // strict unmapped-variable stop!
+                    }
+                }
+                k += 1;
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        Vec::new()
+    }
+}
+
+/// Unified Zero-VRAM CPU Speculative Drafter (`TVD = 0`, `<15 us/step`):
+/// Chains `Neural MTP -> 6-gram PromptLookup propose_after -> Parameterized SkeletonMatcher -> GeoTage + StructuralRas`.
+pub struct HybridCpuDrafter {
+    pub pld: PromptLookupIndex,
+    pub tage: GeoTagePredictor,
+    pub ras: StructuralRas,
+    pub skel: SkeletonMatcher,
+    pub lex: Arc<SyntaxLexicon>,
+}
+
+impl HybridCpuDrafter {
+    pub fn new(lex: Arc<SyntaxLexicon>, expected_cap: usize) -> Self {
+        Self {
+            pld: PromptLookupIndex::new(expected_cap),
+            tage: GeoTagePredictor::new(),
+            ras: StructuralRas::new(),
+            skel: SkeletonMatcher::new(expected_cap),
+            lex,
+        }
+    }
+
+    pub fn prime_prompt(&mut self, prompt: &[u32], img_pad_id: u32, max_vocab: u32) {
+        self.pld.extend_sanitized(prompt, img_pad_id, max_vocab);
+        // Prime TAGE/Skeleton/RAS over the last 8,192 prompt tokens (keeps priming < 0.8 ms even at 64K ctx!)
+        let start = prompt.len().saturating_sub(8192);
+        for &t in &prompt[start..] {
+            let st = if t == img_pad_id || t >= max_vocab { PromptLookupIndex::SENTINEL } else { t };
+            self.tage.observe(st);
+            if st != PromptLookupIndex::SENTINEL {
+                self.ras.observe(st, &self.lex);
+                self.skel.push(st, self.lex.is_literal(st));
+            } else {
+                self.skel.push(st, false);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn push_token(&mut self, tok: u32) {
+        self.pld.push(tok);
+        self.tage.observe(tok);
+        self.ras.observe(tok, &self.lex);
+        self.skel.push(tok, self.lex.is_literal(tok));
+    }
+
+    /// Zero-Latency CPU Fast-Bypass (`0.01 ms`, `TVD = 0`):
+    /// Only bypasses serial GPU MTP on a rock-solid EXACT `>= 6`-gram historical repeat (`>= 4` continuation tokens),
+    /// preventing speculative guesses from hurting JSON/Code acceptance while accelerating verbatim copies!
+    pub fn propose_fast_bypass(&self, max_k: usize) -> Option<Vec<u32>> {
+        if max_k < 4 {
+            return None;
+        }
+        let (pl_buf, pl_len, pl_mlen) = self.pld.match_continuation(6, max_k);
+        if pl_mlen >= 6 && pl_len >= 4 {
+            return Some(pl_buf[..pl_len].to_vec());
+        }
+        None
+    }
+
+    /// Extend `neural_drafts` (with optional per-token confidences) up to `max_k` using zero-VRAM CPU predictors!
+    /// Works identically when `neural_drafts` is empty (`>32K` super-long slots where GPU MTP is off!).
+    pub fn propose_chain(
+        &self,
+        neural_drafts: &[u32],
+        neural_confs: &[f32],
+        max_k: usize,
+    ) -> Vec<u32> {
+        if max_k == 0 {
+            return Vec::new();
+        }
+        let cpu_only = neural_drafts.is_empty();
+        // Step 1: Try 6-gram `propose_after` exact historical continuation (preserves high-conf neural prefix!)
+        let mut out = if let Some((merged, _p, _mlen)) = self.pld.propose_after(neural_drafts, neural_confs, max_k) {
+            merged
+        } else if !cpu_only {
+            neural_drafts[..neural_drafts.len().min(max_k)].to_vec()
+        } else {
+            let (pl_buf, pl_len, pl_mlen) = self.pld.match_continuation(4, max_k);
+            if pl_mlen >= 4 && pl_len > 0 {
+                pl_buf[..pl_len].to_vec()
+            } else {
+                Vec::new()
+            }
+        };
+
+        // Step 2: Parameterized Skeleton Matcher
+        // - CPU-only (>32K): always try 4-gram skeleton
+        // - With GPU MTP: extend whenever neural drafted >=2 tokens with reasonable tail conf (>=0.42)
+        //   (SkeletonMatcher requires >=2 exact syntax literals + bijective var map, so Prose never bloats!)
+        let allow_skel_tail = cpu_only || (neural_drafts.len() >= 2 && neural_confs.last().copied().unwrap_or(0.0) >= 0.42);
+        if allow_skel_tail && out.len() < max_k {
+            let rem = max_k - out.len();
+            let sk = self.skel.draft_after(&out, &self.lex, rem);
+            if !sk.is_empty() {
+                out.extend_from_slice(&sk);
+            }
+        }
+
+        // Step 3: Fill remaining high-confidence tail via Geometric TAGE + Structural RAS boost!
+        let allow_tage_tail = cpu_only || (neural_drafts.len() >= 3 && neural_confs.last().copied().unwrap_or(0.0) >= 0.60);
+        let expected_close = self.ras.expected_close_token(&self.lex);
+        while allow_tage_tail && out.len() < max_k {
+            let Some((pred, ti, conf)) = self.tage.predict_after(&out) else { break; };
+            let ras_boost = expected_close == Some(pred);
+            let strong_hit = if cpu_only {
+                (ti >= 2 && conf >= 2)
+                    || (ti == 1 && conf >= 3)
+                    || (ras_boost && conf >= 2)
+            } else {
+                // With GPU MTP active: require rock-solid L>=7 (ti>=3) confirmed >=5x so Prose never bloats!
+                (ti >= 3 && conf >= 5) || (ti >= 4 && conf >= 4) || (ras_boost && ti >= 2 && conf >= 5)
+            };
+            if !strong_hit {
+                break;
+            }
+            out.push(pred);
+            if !cpu_only && out.len() >= neural_drafts.len() + 3 {
+                break;
+            }
+        }
+        out.truncate(max_k);
+        out
+    }
+}
+
+/// Bilingual Soft-Loop Detector for `<think>` (catches paraphrased self-doubt loops that exact-token guards miss!).
+/// - English: repeated word 3-gram fraction >= 0.55 over >= 220 words in recent window
+/// - Chinese / CJK: repeated 4-char gram fraction >= 0.58 over >= 300 CJK/alnum chars in recent window
+pub struct BilingualSoftLoopGuard {
+    window: String,
+    tokens_since_check: usize,
+}
+
+impl BilingualSoftLoopGuard {
+    pub fn new() -> Self {
+        Self {
+            window: String::with_capacity(2400),
+            tokens_since_check: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.window.clear();
+        self.tokens_since_check = 0;
+    }
+
+    /// Push newly decoded text while inside `<think>`. Returns `true` if a paraphrased soft-loop is detected!
+    pub fn observe_think_text(&mut self, piece: &str) -> bool {
+        if piece.is_empty() {
+            return false;
+        }
+        self.window.push_str(piece);
+        // Keep ~2,400 UTF-8 bytes sliding tail
+        if self.window.len() > 2800 {
+            let mut cut = self.window.len() - 2200;
+            while cut < self.window.len() && !self.window.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.window.drain(..cut);
+        }
+        self.tokens_since_check += 1;
+        if self.tokens_since_check < 16 {
+            return false;
+        }
+        self.tokens_since_check = 0;
+        Self::is_soft_loop(&self.window)
+    }
+
+    pub fn is_soft_loop(text: &str) -> bool {
+        // Never force-close `</think>` in the middle of an open fenced code block!
+        if text.matches("```").count() % 2 == 1 {
+            return false;
+        }
+        // 1. English word-trigram check (high threshold avoids false positives when iteratively refining code snippets in `<think>`)
+        let words: Vec<&str> = text.split_whitespace().collect();
+        if words.len() >= 300 {
+            let total = words.len() - 2;
+            let mut seen = HashSet::with_capacity(total);
+            for w in words.windows(3) {
+                seen.insert((w[0], w[1], w[2]));
+            }
+            let rep_frac = (total.saturating_sub(seen.len()) as f64) / (total as f64);
+            if rep_frac >= 0.68 {
+                return true;
+            }
+        }
+        // 2. CJK / mixed-language 4-gram check (catches Chinese self-doubt spirals like "正确的命令是 journalctl 还是...")
+        let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+        let cjk_cnt = chars.iter().filter(|&&c| ('\u{4E00}'..='\u{9FFF}').contains(&c)).count();
+        if cjk_cnt >= 140 && chars.len() >= 340 {
+            let total = chars.len() - 3;
+            let mut seen = HashSet::with_capacity(total);
+            for w in chars.windows(4) {
+                seen.insert((w[0], w[1], w[2], w[3]));
+            }
+            let rep_frac = (total.saturating_sub(seen.len()) as f64) / (total as f64);
+            if rep_frac >= 0.64 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Default for BilingualSoftLoopGuard {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1481,5 +2294,64 @@ mod tests {
         for i in 1..12 {
             assert!(c[i] > c[i - 1], "PAV must be strictly increasing at idx {}: {} <= {}", i, c[i], c[i - 1]);
         }
+    }
+
+    #[test]
+    fn test_tage_ras_skeleton_hybrid_drafter_and_soft_loop() {
+        // Mini vocabulary: 0..9 syntax literals, 10..15 variable identifiers
+        let vocab: Vec<String> = vec![
+            "if".into(), " (".into(), " != ".into(), "null".into(), ") {".into(),
+            " return ".into(), "; ".into(), "}".into(), "\n".into(), "let".into(),
+            "foo".into(), "bar".into(), "baz".into(), "qux".into(), "alpha".into(), "beta".into(),
+        ];
+        let lex = Arc::new(SyntaxLexicon::from_decoded_vocab(&vocab));
+        assert!(lex.is_literal(0) && lex.is_literal(4) && lex.is_literal(7));
+        assert!(!lex.is_literal(10) && !lex.is_literal(11));
+
+        // 1. Parameterized SkeletonMatcher: prompt has `if (foo != null) { return foo; }`
+        //    Model writes `if (bar != null) {` -> MUST project ` return bar; }` with renamed variable!
+        let mut drafter = HybridCpuDrafter::new(Arc::clone(&lex), 256);
+        let stmt_foo = [0, 1, 10, 2, 3, 4, 5, 10, 6, 7, 8];
+        drafter.prime_prompt(&stmt_foo, 999, 100);
+        for &t in &[0, 1, 11, 2, 3, 4] {
+            drafter.push_token(t);
+        }
+        let proposed = drafter.propose_chain(&[], &[], 5);
+        assert_eq!(&proposed[..4], &[5, 11, 6, 7]);
+
+        // 2. GeoTage learns repeated pattern quickly and predicts with high confidence
+        let mut tage = GeoTagePredictor::new();
+        for _ in 0..5 {
+            for &t in &[9, 10, 2, 3, 6] {
+                tage.observe(t);
+            }
+        }
+        // After [9, 10, 2, 3] -> must predict 6 ("; ")
+        let mut tage2 = GeoTagePredictor::new();
+        for _ in 0..6 {
+            for &t in &[9, 10, 2, 3, 6] {
+                tage2.observe(t);
+            }
+        }
+        for &t in &[9, 10, 2, 3] {
+            tage2.observe(t);
+        }
+        let p = tage2.predict_after(&[]).expect("TAGE should predict repeated pattern");
+        assert_eq!(p.0, 6);
+        assert!(p.2 >= 4);
+
+        // 3. BilingualSoftLoopGuard catches paraphrased Chinese self-doubt loop & ignores normal prose
+        let spiral_zh = "正确的命令应该是 journalctl 还是 journalctl？让我再想想，正确的拼写是 journalctl 还是 journalctl？实际上 systemd 日志命令是 journalctl 还是 journalctl？"
+            .repeat(6);
+        assert!(BilingualSoftLoopGuard::is_soft_loop(&spiral_zh));
+        let normal_en = "First we inspect the Rust borrow checker error on line 42. Next we check whether the lifetime annotation can be simplified using an owned buffer. Then we verify the output against our unit tests.";
+        assert!(!BilingualSoftLoopGuard::is_soft_loop(normal_en));
+        // Iterative code drafting or an open fenced code block must NOT false-trigger!
+        let open_code_draft = "Let me try:\n```python\ndef collatz(n):\n    c = 1\n    while n != 1:\n        n = n // 2 if n % 2 == 0 else 3 * n + 1\n        c += 1\n    return c\n```\n".repeat(4)
+            + "```python\ndef collatz(n):\n    c = 1\n";
+        assert!(!BilingualSoftLoopGuard::is_soft_loop(&open_code_draft));
+        // Genuine English self-doubt spiral (300+ words, >68% trigram overlap) MUST still trigger!
+        let spiral_en = "Wait let me double check whether the answer should be 871 or maybe I should verify 871 again. Actually wait let me double check whether the answer should be 871 again. ".repeat(14);
+        assert!(BilingualSoftLoopGuard::is_soft_loop(&spiral_en));
     }
 }

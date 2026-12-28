@@ -19,13 +19,14 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 
-/// Dynamic Confidence Speculative Tree produced by `MtpDrafter::draft_tree` (up to `M <= 8` nodes!)
+/// Dynamic Confidence Speculative Tree produced by `MtpDrafter::draft_tree` (up to `M <= 12` nodes!)
 #[derive(Debug, Clone)]
 pub struct DraftTree {
     pub tokens: Vec<u32>,
-    pub parents: [i32; 8],
-    pub depths: [i32; 8],
-    pub anc_masks: [i32; 8],
+    pub parents: [i32; 12],
+    pub depths: [i32; 12],
+    pub anc_masks: [i32; 12],
+    pub cum_p: [f32; 12],
 }
 
 struct MtpTensor {
@@ -89,6 +90,7 @@ pub struct MtpDrafter {
     draft_head_v1_cjk: usize,
     vocab_band: u8, // 0 = Latin (~40K), 1 = Latin+CJK (~94K), 2 = Full (106K)
     latin_fast_enabled: bool,
+    tok_band_lut: Vec<u8>,
     d_hidden_g1: *mut f32,
     d_logits_g1: *mut f32,
     draft_head_dtype: TensorDType,
@@ -102,9 +104,9 @@ pub struct MtpDrafter {
     d_step_meta: *mut QdBatchStepMeta,
     d_tree_meta: *mut QdTreeMeta,
     d_r_tree: *mut f32,     // [9, 4*H] cached MTP residuals for TreeWY nodes 0..7 + slot 8 = fixed root!
-    m1_graphs: HashMap<u8, *mut c_void>,             // keyed by regime for slot 0 M=1!
-    batch_graphs: HashMap<(usize, u8), *mut c_void>, // keyed by (b, regime) for multi-slot B=1..4!
-    tree_graphs: HashMap<(usize, u8), *mut c_void>,  // v10.0 Pass #21: keyed by (b, regime) for TreeWY B=1..2!
+    m1_graphs: HashMap<u8, *mut c_void>,                 // keyed by regime for slot 0 M=1!
+    batch_graphs: HashMap<(usize, u8, u8), *mut c_void>, // keyed by (b, regime, band) for multi-slot B=1..4!
+    tree_graphs: HashMap<(usize, usize, u8, u8), *mut c_void>,  // keyed by (slot_id, b, regime, band) for TreeWY B=1..2!
     kv_sync_graphs: HashMap<usize, *mut c_void>,     // v10.0 Pass #22: keyed by t=1..7 for 1-launch MTP KV catch-up!
     // Activation scratch (up to MAX_M = 8 tokens for batched catch-up or B<=4 multi-user drafting!)
     d_emb: *mut f32,        // [8, H]
@@ -452,6 +454,36 @@ impl MtpDrafter {
                 rt.sync_gpu(1)?;
                 (dst0, dst1, v0, v1, v0_lat, v1_lat, v0_cjk, v1_cjk, dh1, dl1, TensorDType::Q4_0Soa, n_sub, true)
             } else {
+                // TP=1 3-Band Script-Aware Contiguous Draft Head (Band0: ~40K Latin/Code/JSON | Band1: ~54K CJK | Band2: ~12K Other)
+                // Enables 2.6x faster strided Q4_0_SOA draft head on English/Code/JSON with ZERO extra VRAM & TVD=0!
+                let mut band0: Vec<u32> = Vec::with_capacity(n_sub);
+                let mut band1: Vec<u32> = Vec::with_capacity(n_sub);
+                let mut band2: Vec<u32> = Vec::with_capacity(n_sub / 4);
+                for &id in &draft_vocab {
+                    let b = if let Some(tok) = tokenizer {
+                        Self::classify_token_bytes(&tok.decode_token_bytes(id))
+                    } else if id < 65536 || id >= 247800 {
+                        0u8
+                    } else {
+                        1u8
+                    };
+                    match b {
+                        0 => band0.push(id),
+                        1 => band1.push(id),
+                        _ => band2.push(id),
+                    }
+                }
+                let (v0_lat, v0_cjk) = if band0.len() >= 1024 && !band1.is_empty() {
+                    let vl = band0.len();
+                    let vc = vl + band1.len();
+                    draft_vocab.clear();
+                    draft_vocab.extend_from_slice(&band0);
+                    draft_vocab.extend_from_slice(&band1);
+                    draft_vocab.extend_from_slice(&band2);
+                    (vl, vc)
+                } else {
+                    (0usize, 0usize)
+                };
                 let ids_gpu = rt.malloc_gpu(gpu_slot, n_sub * 4)?;
                 let ids_bytes = unsafe { std::slice::from_raw_parts(draft_vocab.as_ptr() as *const u8, n_sub * 4) };
                 rt.upload_bytes(gpu_slot, ids_gpu, ids_bytes, false)?;
@@ -463,7 +495,7 @@ impl MtpDrafter {
                 }
                 rt.sync_gpu(gpu_slot)?;
                 rt.free_gpu(gpu_slot, ids_gpu);
-                (dst_head, std::ptr::null_mut(), n_sub, 0, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), TensorDType::Q4_0Soa, n_sub, true)
+                (dst_head, std::ptr::null_mut(), n_sub, 0, v0_lat, 0, v0_cjk, 0, std::ptr::null_mut(), std::ptr::null_mut(), TensorDType::Q4_0Soa, n_sub, true)
             }
         } else if !draft_vocab.is_empty() && target_head_dtype != TensorDType::Q8_0Soa && target_head_dtype != TensorDType::Q6KSoa {
             let n_sub = draft_vocab.len();
@@ -519,10 +551,20 @@ impl MtpDrafter {
         let d_pos = rt.malloc_gpu(gpu_slot, seed_m * 4)? as *mut i32;
         let max_logits_rows = if max_slots > 1 { 4 } else { 2 };
 
+        // Build O(1) per-token script band LUT (0=Latin/Code/JSON, 1=CJK, 2=Other) for TP=1 3-band strided draft head!
+        let mut tok_band_lut = vec![0u8; cfg.vocab_size];
+        if let Some(tok) = tokenizer {
+            let n_lut = tok.id_to_token.len().min(cfg.vocab_size);
+            for id in 0..n_lut {
+                tok_band_lut[id] = Self::classify_token_bytes(&tok.decode_token_bytes(id as u32));
+            }
+        }
+
         println!(
-            "  [MTP] Loaded Native Zero-Sync Qwen4Exp MTP on GPU {} (512 Q2_0 experts 100% VRAM + {} CJK {} {} draft head, {} KV slots x {})",
+            "  [MTP] Loaded Native Zero-Sync Qwen4Exp MTP on GPU {} (512 Q2_0 experts 100% VRAM + {} CJK {} {} draft head [Band0={} Band1={}], {} KV slots x {})",
             gpu_slot, vocab_subset_len, draft_head_dtype.name(),
             if !draft_head_ptr_g1.is_null() { "TP=2" } else { "TP=1" },
+            draft_head_v0_latin, draft_head_v0_cjk,
             max_slots, max_ctx
         );
 
@@ -573,6 +615,7 @@ impl MtpDrafter {
             draft_head_v1_cjk,
             vocab_band: 2,
             latin_fast_enabled,
+            tok_band_lut,
             d_hidden_g1,
             d_logits_g1,
             draft_head_dtype,
@@ -583,7 +626,7 @@ impl MtpDrafter {
             d_v_table,
             d_step_meta,
             d_tree_meta,
-            d_r_tree: alloc_f32((max_m + 1) * hc_dim)?,
+            d_r_tree: alloc_f32((max_m.max(12) + 1) * hc_dim)?,
             m1_graphs: HashMap::new(),
             batch_graphs: HashMap::new(),
             tree_graphs: HashMap::new(),
@@ -671,14 +714,14 @@ impl MtpDrafter {
         rt.linear_forward(g, self.fc_hidden.ptr, self.fc_hidden.dtype, self.d_hn, self.d_h2, total_t * hc, h, h, false)?;
         rt.mtp_add_streams_broadcast(g, self.d_h2, self.d_e2, self.d_r, total_t, hc, h)?;
 
-        self.run_gr_read(rt, cfg, None, &self.hc_attn_norm, &self.hc_attn_down, &self.hc_attn_up, Some(&self.hc_attn_inject), total_t)?;
+        self.run_gr_read(rt, cfg, None, &self.hc_attn_norm, &self.hc_attn_down, &self.hc_attn_up, None, total_t)?;
 
         rt.linear_forward(g, self.k_proj.ptr, self.k_proj.dtype, self.d_hidden, self.d_k, total_t, 512, h, false)?;
         rt.linear_forward_ex(g, self.v_proj.ptr, self.v_proj.dtype, self.d_hidden, self.d_v, total_t, 512, h, 1.0, false, true)?;
         rt.qk_norm_rope(
             g, self.d_q_cur, self.d_k,
             self.q_norm.ptr as *const f32, self.k_norm.ptr as *const f32,
-            self.d_pos, total_t, cfg.head_count, cfg.head_count_kv, cfg.key_length, cfg.rope_dim, cfg.rope_freq_base, eps,
+            self.d_pos, total_t, 0, cfg.head_count_kv, cfg.key_length, cfg.rope_dim, cfg.rope_freq_base, eps,
         )?;
 
         let kv_dim = cfg.head_count_kv * cfg.key_length;
@@ -837,14 +880,14 @@ impl MtpDrafter {
             return Ok(Some((real_tok, prob)));
         }
 
-        // v10.0 Pass #22: 1-Launch CUDA-Graphed MTP KV Catch-Up (compute_last_logit=false, t=1..7, slot 0!)
-        if !compute_last_logit && slot_id == 0 && t <= 7 && use_mtp_graph {
+        // v10.0 Pass #22: 1-Launch CUDA-Graphed MTP KV Catch-Up (compute_last_logit=false, t=1..11, slot 0!)
+        if !compute_last_logit && slot_id == 0 && t <= 11 && use_mtp_graph {
             if d_r_in != self.d_r as *const f32 {
                 rt.memcpy_d2d(g, self.d_r as *mut c_void, d_r_in as *const c_void, t * hc_dim * 4)?;
             }
             let emb_bytes = unsafe { std::slice::from_raw_parts(emb_host.as_ptr() as *const u8, t * h * 4) };
             rt.upload_bytes(g, self.d_emb as *mut c_void, emb_bytes, false)?;
-            let mut pos_v = [0i32; 8];
+            let mut pos_v = [0i32; 12];
             for i in 0..t { pos_v[i] = (start_pos + i) as i32; }
             rt.upload_bytes(g, self.d_pos as *mut c_void, unsafe {
                 std::slice::from_raw_parts(pos_v.as_ptr() as *const u8, t * 4)
@@ -858,13 +901,13 @@ impl MtpDrafter {
                 rt.per_stream_rmsnorm(g, self.d_r, self.pre_fc_norm_hid.ptr as *const f32, self.d_hn, t, 1, hc_dim, eps)?;
                 rt.linear_forward(g, self.fc_hidden.ptr, self.fc_hidden.dtype, self.d_hn, self.d_h2, t * hc, h, h, false)?;
                 rt.mtp_add_streams_broadcast(g, self.d_h2, self.d_e2, self.d_r, t, hc, h)?;
-                self.run_gr_read(rt, cfg, None, &self.hc_attn_norm, &self.hc_attn_down, &self.hc_attn_up, Some(&self.hc_attn_inject), t)?;
+                self.run_gr_read(rt, cfg, None, &self.hc_attn_norm, &self.hc_attn_down, &self.hc_attn_up, None, t)?;
                 rt.linear_forward(g, self.k_proj.ptr, self.k_proj.dtype, self.d_hidden, self.d_k, t, 512, h, false)?;
                 rt.linear_forward_ex(g, self.v_proj.ptr, self.v_proj.dtype, self.d_hidden, self.d_v, t, 512, h, 1.0, false, true)?;
                 rt.qk_norm_rope(
                     g, self.d_q_cur, self.d_k,
                     self.q_norm.ptr as *const f32, self.k_norm.ptr as *const f32,
-                    self.d_pos, t, cfg.head_count, cfg.head_count_kv, cfg.key_length, cfg.rope_dim, cfg.rope_freq_base, eps,
+                    self.d_pos, t, 0, cfg.head_count_kv, cfg.key_length, cfg.rope_dim, cfg.rope_freq_base, eps,
                 )?;
                 rt.q8_kv_append(g, self.d_k, self.d_v, k_cache, v_cache, self.d_pos, t, cfg.head_count_kv, cfg.key_length)?;
                 let ge = rt.graph_end_capture(g)?;
@@ -993,6 +1036,7 @@ impl MtpDrafter {
         d_r_in: *const f32,  // [B, 4*H]
         emb_host: &[f32],    // [B * H]
         positions: &[usize], // [B]
+        band: u8,            // 0=Latin(~40K), 1=Latin+CJK(~94K), 2=Full(106K)
     ) -> Result<Vec<(u32, f32)>> {
         let b = slot_ids.len();
         if b == 0 || b > 4 {
@@ -1024,19 +1068,30 @@ impl MtpDrafter {
             std::slice::from_raw_parts((&meta as *const QdBatchStepMeta) as *const u8, std::mem::size_of::<QdBatchStepMeta>())
         }, false)?;
 
-        let (regime, split_k): (u8, usize) = if max_len < 48 {
-            (0, 0)
-        } else if max_len < 256 {
-            (1, 8)
-        } else if max_len < 16384 {
-            (2, 16)
+        // 2-regime CUDA Graph keying: eliminates mid-request recapture spikes across 1..8192 tokens!
+        let (regime, split_k): (u8, usize) = if max_len < 8192 {
+            (0, 8)
         } else {
-            (3, 32)
+            (1, 32)
         };
         let d_pos_ptr = unsafe { std::ptr::addr_of!((*self.d_step_meta).pos_flat[0]) };
 
+        let use_strided = self.latin_fast_enabled
+            && self.draft_head_dtype == TensorDType::Q4_0Soa
+            && self.draft_head_v0_latin > 0
+            && self.draft_head_v0_cjk > self.draft_head_v0_latin;
+        let (eff_band, active_rows): (u8, usize) = if use_strided {
+            match band {
+                0 => (0, self.draft_head_v0_latin),
+                1 => (1, self.draft_head_v0_cjk),
+                _ => (2, self.vocab_subset_len),
+            }
+        } else {
+            (2, self.vocab_subset_len)
+        };
+
         let use_mtp_graph = std::env::var("QD_MTP_GRAPH").map(|v| v != "0").unwrap_or(true);
-        let key = (b, regime);
+        let key = (b, regime, eff_band);
         if use_mtp_graph {
             let exec = if let Some(&cached) = self.batch_graphs.get(&key) {
                 cached
@@ -1053,9 +1108,8 @@ impl MtpDrafter {
                 rt.linear_forward(g, self.k_proj.ptr, self.k_proj.dtype, self.d_hidden, self.d_k, b, 512, h, false)?;
                 rt.linear_forward_ex(g, self.v_proj.ptr, self.v_proj.dtype, self.d_hidden, self.d_v, b, 512, h, 1.0, false, true)?;
                 rt.linear_forward_ex(g, self.q_proj.ptr, self.q_proj.dtype, self.d_hidden, self.d_q_full, b, 12288, h, 1.0, false, true)?;
-                rt.qsa_split_q_gate(g, self.d_q_full, self.d_q_cur, self.d_q_gate, b, cfg.head_count, cfg.key_length)?;
-                rt.qk_norm_rope(
-                    g, self.d_q_cur, self.d_k,
+                rt.qsa_split_norm_rope(
+                    g, self.d_q_full, self.d_q_cur, self.d_q_gate, self.d_k,
                     self.q_norm.ptr as *const f32, self.k_norm.ptr as *const f32,
                     d_pos_ptr, b, cfg.head_count, cfg.head_count_kv, cfg.key_length, cfg.rope_dim, cfg.rope_freq_base, eps,
                 )?;
@@ -1104,8 +1158,12 @@ impl MtpDrafter {
                     rt.gr_gated_mean(g, self.d_xn, self.d_gr_up, self.d_hidden, b, hc, h)?;
                 }
 
-                rt.linear_forward(g, self.draft_head_ptr, self.draft_head_dtype, self.d_hidden, self.d_logits, b, self.vocab_subset_len, h, false)?;
-                rt.argmax_prob_batch_launch(g, self.d_logits, b, self.vocab_subset_len)?;
+                if active_rows < self.vocab_subset_len && self.draft_head_dtype == TensorDType::Q4_0Soa {
+                    rt.linear_q4_0_soa_strided(g, self.draft_head_ptr, self.vocab_subset_len, active_rows, h, self.d_hidden, self.d_logits, b)?;
+                } else {
+                    rt.linear_forward(g, self.draft_head_ptr, self.draft_head_dtype, self.d_hidden, self.d_logits, b, self.vocab_subset_len, h, false)?;
+                }
+                rt.argmax_prob_batch_launch(g, self.d_logits, b, active_rows)?;
                 let ge = rt.graph_end_capture(g)?;
                 self.batch_graphs.insert(key, ge);
                 ge
@@ -1188,10 +1246,14 @@ impl MtpDrafter {
             rt.gr_gated_mean(g, self.d_xn, self.d_gr_up, self.d_hidden, b, hc, h)?;
         }
 
-        rt.linear_forward(g, self.draft_head_ptr, self.draft_head_dtype, self.d_hidden, self.d_logits, b, self.vocab_subset_len, h, false)?;
+        if active_rows < self.vocab_subset_len && self.draft_head_dtype == TensorDType::Q4_0Soa {
+            rt.linear_q4_0_soa_strided(g, self.draft_head_ptr, self.vocab_subset_len, active_rows, h, self.d_hidden, self.d_logits, b)?;
+        } else {
+            rt.linear_forward(g, self.draft_head_ptr, self.draft_head_dtype, self.d_hidden, self.d_logits, b, self.vocab_subset_len, h, false)?;
+        }
         let mut idxs = vec![0u32; b];
         let mut probs = vec![0.0f32; b];
-        rt.argmax_prob_batch_f32(g, self.d_logits, b, self.vocab_subset_len, &mut idxs, &mut probs)?;
+        rt.argmax_prob_batch_f32(g, self.d_logits, b, active_rows, &mut idxs, &mut probs)?;
         let mut out = Vec::with_capacity(b);
         for bi in 0..b {
             let real_tok = if !self.draft_vocab.is_empty() {
@@ -1206,7 +1268,7 @@ impl MtpDrafter {
 
     /// v10.0: Draft up to `max_k` confident tokens for `B <= 4` independent users simultaneously!
     #[allow(clippy::too_many_arguments)]
-    pub fn draft_batch_slots<F>(
+    pub fn draft_batch_slots_with_conf<F>(
         &mut self,
         rt: &CudaRuntime,
         cfg: &Qwen4ExpConfig,
@@ -1217,53 +1279,118 @@ impl MtpDrafter {
         max_k: usize,
         min_p: f32,
         mut lookup_emb: F,
-    ) -> Result<Vec<Vec<u32>>>
+    ) -> Result<Vec<(Vec<u32>, Vec<f32>)>>
     where
         F: FnMut(u32, &mut [f32]) -> Result<()>,
     {
         let b = slot_ids.len();
-        let mut all_drafts = vec![Vec::with_capacity(max_k); b];
+        let mut all_drafts: Vec<(Vec<u32>, Vec<f32>)> = (0..b)
+            .map(|_| (Vec::with_capacity(max_k), Vec::with_capacity(max_k)))
+            .collect();
         if b == 0 || max_k == 0 {
             return Ok(all_drafts);
         }
         let h = cfg.embedding_length;
         let mut emb_buf = vec![0.0f32; b * h];
         let mut cur_toks: Vec<u32> = anchor_toks.to_vec();
-        let mut active: Vec<bool> = anchor_pos.iter().map(|&p| p + max_k < self.max_ctx).collect();
+        let active: Vec<bool> = anchor_pos.iter().map(|&p| p + max_k < self.max_ctx).collect();
         if !active.iter().any(|&a| a) {
             return Ok(all_drafts);
         }
 
         let mut step_pos = vec![0usize; b];
         let mut cum_p = vec![1.0f32; b];
-        let keep_p: f32 = std::env::var("QD_BATCH_SPEC_KEEP_P").ok().and_then(|s| s.parse().ok()).unwrap_or(min_p);
+        let mut band: u8 = 0;
+        for &t in anchor_toks {
+            if let Some(&tb) = self.tok_band_lut.get(t as usize) {
+                if tb > band { band = tb; }
+            }
+        }
+        let env_keep_p = std::env::var("QD_BATCH_SPEC_KEEP_P").ok().and_then(|s| s.parse::<f32>().ok());
+        // Exact Online Dinkelbach Renewal-Rate Stopping for Dual-V100 128-bit uint4 MoE (TVD=0):
+        //   C1 empirical cost: base=15.0ms, verify=+2.20ms/tok, mtp=+0.50ms/tok (up to K=11 borrowed pool!)
+        //   C4 (b=2) empirical half-tick cost: base=10.5ms, verify=+2.80ms/step, mtp=+0.60ms/step
+        let (mut expected_toks, mut est_ms, verify_ms, mtp_ms) = if b == 1 {
+            (1.0f32, 15.0f32, 2.20f32, 0.50f32)
+        } else {
+            (b as f32, 10.5f32, 1.05f32 * (b as f32), 0.35f32 * (b as f32))
+        };
         for step in 0..max_k {
             for bi in 0..b {
                 lookup_emb(cur_toks[bi], &mut emb_buf[bi * h..(bi + 1) * h])?;
                 step_pos[bi] = (anchor_pos[bi] + step).min(self.max_ctx - 1);
             }
             let r_in = if step == 0 { d_r_anchors } else { self.d_r as *const f32 };
-            let res = self.forward_batch_slots(rt, cfg, slot_ids, r_in, &emb_buf, &step_pos)?;
+            let res = self.forward_batch_slots(rt, cfg, slot_ids, r_in, &emb_buf, &step_pos, band)?;
+            est_ms += mtp_ms;
+            let mut sum_cum_p = 0.0f32;
             for bi in 0..b {
-                cum_p[bi] *= res[bi].1;
-            }
-            let any_keep = (0..b).any(|bi| active[bi] && cum_p[bi] >= keep_p);
-            if !any_keep {
-                break;
-            }
-            for bi in 0..b {
-                let (tok, _prob) = res[bi];
-                all_drafts[bi].push(tok);
-                cur_toks[bi] = tok;
-                if cum_p[bi] < min_p {
-                    active[bi] = false;
+                if active[bi] {
+                    cum_p[bi] *= res[bi].1;
+                    sum_cum_p += cum_p[bi];
+                } else {
+                    cum_p[bi] = 0.0;
                 }
             }
-            if !(0..b).any(|bi| active[bi]) {
+            let keep_ok = if let Some(kp) = env_keep_p {
+                (0..b).any(|bi| active[bi] && cum_p[bi] >= kp)
+            } else if b == 1 {
+                let keep_thr = ((expected_toks / est_ms) * verify_ms).clamp(0.24, 0.62).max(min_p);
+                cum_p[0] >= keep_thr
+            } else {
+                let keep_thr = ((expected_toks / est_ms) * verify_ms).clamp(0.30 * (b as f32), 0.58 * (b as f32));
+                sum_cum_p >= keep_thr
+            };
+            if !keep_ok {
                 break;
+            }
+            for bi in 0..b {
+                let (tok, prob) = res[bi];
+                all_drafts[bi].0.push(tok);
+                all_drafts[bi].1.push(prob);
+                cur_toks[bi] = tok;
+                if let Some(&tb) = self.tok_band_lut.get(tok as usize) {
+                    if tb > band { band = tb; }
+                }
+            }
+            expected_toks += sum_cum_p;
+            est_ms += verify_ms;
+            if env_keep_p.is_none() {
+                let cont_ok = if b == 1 {
+                    let cont_thr = ((expected_toks / est_ms) * (verify_ms + mtp_ms)).clamp(0.30, 0.68).max(min_p);
+                    cum_p[0] >= cont_thr
+                } else {
+                    let cont_thr = ((expected_toks / est_ms) * (verify_ms + mtp_ms)).clamp(0.36 * (b as f32), 0.64 * (b as f32));
+                    sum_cum_p >= cont_thr
+                };
+                if !cont_ok {
+                    break;
+                }
             }
         }
         Ok(all_drafts)
+    }
+
+    pub fn draft_batch_slots<F>(
+        &mut self,
+        rt: &CudaRuntime,
+        cfg: &Qwen4ExpConfig,
+        slot_ids: &[usize],
+        d_r_anchors: *const f32, // [B, 4*H]
+        anchor_toks: &[u32],     // [B]
+        anchor_pos: &[usize],    // [B]
+        max_k: usize,
+        min_p: f32,
+        lookup_emb: F,
+    ) -> Result<Vec<Vec<u32>>>
+    where
+        F: FnMut(u32, &mut [f32]) -> Result<()>,
+    {
+        Ok(self
+            .draft_batch_slots_with_conf(rt, cfg, slot_ids, d_r_anchors, anchor_toks, anchor_pos, max_k, min_p, lookup_emb)?
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect())
     }
 
     /// Propose up to `max_k` (`--spec 4`) draft tokens starting from anchor `(d_r_anchor, anchor_tok)`
@@ -1343,6 +1470,7 @@ impl MtpDrafter {
         &mut self,
         rt: &CudaRuntime,
         cfg: &Qwen4ExpConfig,
+        slot_id: usize,
         b: usize,
         r_src_nodes: &[Option<usize>],
         d_r_root: *const f32,
@@ -1351,6 +1479,7 @@ impl MtpDrafter {
         tree_len: usize,
         meta: &QdTreeMeta,
         dst_nodes: &[usize],
+        band: u8,
     ) -> Result<Vec<(u32, f32, u32, f32)>> {
         let g = self.gpu_slot;
         let h = cfg.embedding_length;
@@ -1358,8 +1487,8 @@ impl MtpDrafter {
         let hc_dim = hc * h;
         let lr = cfg.hc_low_rank;
         let eps = cfg.rms_norm_eps;
-        let k_cache = self.d_k_caches[0];
-        let v_cache = self.d_v_caches[0];
+        let k_cache = self.d_k_caches[slot_id];
+        let v_cache = self.d_v_caches[slot_id];
 
         let mut meta_full = *meta;
         meta_full.tree_base = tree_base as i32;
@@ -1367,13 +1496,13 @@ impl MtpDrafter {
         let mut need_root = false;
         for bi in 0..b {
             match r_src_nodes[bi] {
-                None => { meta_full.r_src[bi] = 8; need_root = true; }
+                None => { meta_full.r_src[bi] = 12; need_root = true; }
                 Some(p_node) => { meta_full.r_src[bi] = p_node as i32; }
             }
             meta_full.r_dst[bi] = dst_nodes[bi] as i32;
         }
         if need_root {
-            let root_slot = unsafe { self.d_r_tree.add(8 * hc_dim) };
+            let root_slot = unsafe { self.d_r_tree.add(12 * hc_dim) };
             rt.memcpy_d2d(g, root_slot as *mut c_void, d_r_root as *const c_void, hc_dim * 4)?;
         }
         let emb_bytes = unsafe { std::slice::from_raw_parts(emb_host.as_ptr() as *const u8, b * h * 4) };
@@ -1383,22 +1512,28 @@ impl MtpDrafter {
         }, false)?;
 
         let total_len = tree_base + tree_len;
-        let (regime, split_k): (u8, usize) = if total_len < 48 {
-            (0, 0)
-        } else if total_len < 256 {
-            (1, 8)
-        } else if total_len < 16384 {
-            (2, 16)
+        let (regime, split_k): (u8, usize) = if total_len < 8192 {
+            (0, 8)
         } else {
-            (3, 80)
+            (1, 32)
         };
         let tp2_head = !self.draft_head_ptr_g1.is_null();
+        let eff_band: u8 = if !tp2_head && self.draft_head_dtype == TensorDType::Q4_0Soa && self.latin_fast_enabled {
+            band.min(2)
+        } else {
+            2
+        };
+        let active_rows = match eff_band {
+            0 if self.draft_head_v0_latin > 0 => self.draft_head_v0_latin,
+            1 if self.draft_head_v0_cjk > 0 => self.draft_head_v0_cjk,
+            _ => self.vocab_subset_len,
+        };
         let use_tree_graph = std::env::var("QD_MTP_GRAPH").map(|v| v != "0").unwrap_or(true);
         let d_rope_ptr = unsafe { std::ptr::addr_of!((*self.d_tree_meta).rope_pos[0]) };
         let d_kv_ptr   = unsafe { std::ptr::addr_of!((*self.d_tree_meta).kv_slots[0]) };
 
         if use_tree_graph {
-            let key = (b, regime);
+            let key = (slot_id, b, regime, eff_band);
             let exec = if let Some(&cached) = self.tree_graphs.get(&key) {
                 cached
             } else {
@@ -1415,9 +1550,8 @@ impl MtpDrafter {
                 rt.linear_forward(g, self.k_proj.ptr, self.k_proj.dtype, self.d_hidden, self.d_k, b, 512, h, false)?;
                 rt.linear_forward_ex(g, self.v_proj.ptr, self.v_proj.dtype, self.d_hidden, self.d_v, b, 512, h, 1.0, false, true)?;
                 rt.linear_forward_ex(g, self.q_proj.ptr, self.q_proj.dtype, self.d_hidden, self.d_q_full, b, 12288, h, 1.0, false, self.q_proj.dtype == self.v_proj.dtype)?;
-                rt.qsa_split_q_gate(g, self.d_q_full, self.d_q_cur, self.d_q_gate, b, cfg.head_count, cfg.key_length)?;
-                rt.qk_norm_rope(
-                    g, self.d_q_cur, self.d_k,
+                rt.qsa_split_norm_rope(
+                    g, self.d_q_full, self.d_q_cur, self.d_q_gate, self.d_k,
                     self.q_norm.ptr as *const f32, self.k_norm.ptr as *const f32,
                     d_rope_ptr, b, cfg.head_count, cfg.head_count_kv, cfg.key_length, cfg.rope_dim, cfg.rope_freq_base, eps,
                 )?;
@@ -1426,8 +1560,17 @@ impl MtpDrafter {
                     g, self.d_q_cur, k_cache, v_cache, self.d_tree_meta, self.d_attn_out,
                     b, cfg.head_count, cfg.head_count_kv, cfg.key_length, split_k,
                 )?;
-                rt.qsa_apply_sigmoid_gate(g, self.d_attn_out, self.d_q_gate, b * 6144)?;
-                rt.linear_forward(g, self.o_proj.ptr, self.o_proj.dtype, self.d_attn_out, self.d_sub_out, b, h, 6144, false)?;
+                let op_q8 = matches!(
+                    self.o_proj.dtype,
+                    TensorDType::Q6KSoa | TensorDType::Q6K | TensorDType::IQ4XS | TensorDType::IQ4NL
+                    | TensorDType::Q4K | TensorDType::Q5K | TensorDType::Q8_0Soa | TensorDType::Q4_0Soa
+                );
+                if op_q8 {
+                    rt.qsa_apply_sigmoid_gate_q8(g, self.d_attn_out, self.d_q_gate, b * 6144)?;
+                } else {
+                    rt.qsa_apply_sigmoid_gate(g, self.d_attn_out, self.d_q_gate, b * 6144)?;
+                }
+                rt.linear_forward_ex(g, self.o_proj.ptr, self.o_proj.dtype, self.d_attn_out, self.d_sub_out, b, h, 6144, 1.0, false, op_q8)?;
 
                 self.run_gr_read(rt, cfg, Some(self.d_sub_out), &self.hc_mlp_norm, &self.hc_mlp_down, &self.hc_mlp_up, Some(&self.hc_mlp_inject), b)?;
 
@@ -1469,8 +1612,12 @@ impl MtpDrafter {
                     rt.gr_gated_mean(g, self.d_xn, self.d_gr_up, self.d_hidden, b, hc, h)?;
                 }
                 if !tp2_head {
-                    rt.linear_forward(g, self.draft_head_ptr, self.draft_head_dtype, self.d_hidden, self.d_logits, b, self.vocab_subset_len, h, false)?;
-                    rt.argmax_top2_prob_batch_launch(g, self.d_logits, b, self.vocab_subset_len)?;
+                    if active_rows < self.vocab_subset_len && self.draft_head_dtype == TensorDType::Q4_0Soa {
+                        rt.linear_q4_0_soa_strided(g, self.draft_head_ptr, self.vocab_subset_len, active_rows, h, self.d_hidden, self.d_logits, b)?;
+                    } else {
+                        rt.linear_forward(g, self.draft_head_ptr, self.draft_head_dtype, self.d_hidden, self.d_logits, b, self.vocab_subset_len, h, false)?;
+                    }
+                    rt.argmax_top2_prob_batch_launch(g, self.d_logits, b, active_rows)?;
                 }
                 let ge = rt.graph_end_capture(g)?;
                 self.tree_graphs.insert(key, ge);
@@ -1704,37 +1851,60 @@ impl MtpDrafter {
         anchor_pos: usize,
         max_nodes: usize,
         max_depth: usize,
+        lookup_emb: F,
+    ) -> Result<DraftTree>
+    where
+        F: FnMut(u32, &mut [f32]) -> Result<()>,
+    {
+        self.draft_tree_slot(rt, cfg, 0, d_r_anchor, anchor_tok, anchor_pos, max_nodes, max_depth, lookup_emb)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_tree_slot<F>(
+        &mut self,
+        rt: &CudaRuntime,
+        cfg: &Qwen4ExpConfig,
+        slot_id: usize,
+        d_r_anchor: *const f32,
+        anchor_tok: u32,
+        anchor_pos: usize,
+        max_nodes: usize,
+        max_depth: usize,
         mut lookup_emb: F,
     ) -> Result<DraftTree>
     where
         F: FnMut(u32, &mut [f32]) -> Result<()>,
     {
-        let max_nodes = max_nodes.clamp(1, 8);
+        let max_nodes = max_nodes.clamp(1, 12);
         let mut tree = DraftTree {
             tokens: Vec::with_capacity(max_nodes),
-            parents: [-1; 8],
-            depths: [0; 8],
-            anc_masks: [0; 8],
+            parents: [-1; 12],
+            depths: [0; 12],
+            anc_masks: [0; 12],
+            cum_p: [0.0; 12],
         };
         tree.tokens.push(anchor_tok);
         tree.parents[0] = -1;
         tree.depths[0] = 0;
         tree.anc_masks[0] = 1;
+        tree.cum_p[0] = 1.0;
 
-        if max_nodes <= 1 || max_depth == 0 || anchor_pos + 9 >= self.max_ctx {
+        if max_nodes <= 1 || max_depth == 0 || slot_id >= self.max_slots || anchor_pos + 13 >= self.max_ctx {
             return Ok(tree);
         }
 
-        let fork_p1: f32 = std::env::var("QD_TREE_FORK_P1").ok().and_then(|s| s.parse().ok()).unwrap_or(0.62);
-        let fork_p2: f32 = std::env::var("QD_TREE_FORK_P2").ok().and_then(|s| s.parse().ok()).unwrap_or(0.22);
-        let keep_p: f32  = std::env::var("QD_TREE_KEEP_P").ok().and_then(|s| s.parse().ok()).unwrap_or(0.28);
-        let cont_p: f32  = std::env::var("QD_TREE_CONT_P").ok().and_then(|s| s.parse().ok()).unwrap_or(0.38);
-        let max_rounds: usize = std::env::var("QD_TREE_MAX_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
+        // Empirically calibrated 12-Node TreeWY Renewal-Rate Parameters on Dual-V100 (+2.40ms/node, TVD = 0):
+        let fork_p1: f32 = std::env::var("QD_TREE_FORK_P1").ok().and_then(|s| s.parse().ok()).unwrap_or(0.65);
+        let fork_p2: f32 = std::env::var("QD_TREE_FORK_P2").ok().and_then(|s| s.parse().ok()).unwrap_or(0.26);
+        let keep_p: f32  = std::env::var("QD_TREE_KEEP_P").ok().and_then(|s| s.parse().ok()).unwrap_or(0.32);
+        let cont_p: f32  = std::env::var("QD_TREE_CONT_P").ok().and_then(|s| s.parse().ok()).unwrap_or(0.42);
+        let max_rounds: usize = std::env::var("QD_TREE_MAX_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(9);
 
+        let mut band = self.tok_band_lut.get(anchor_tok as usize).copied().unwrap_or(2);
         let h = cfg.embedding_length;
         let mut emb_buf = vec![0.0f32; 2 * h];
-        let mut cum_p = [0.0f32; 8];
-        let mut expanded = [false; 8];
+        let mut cum_p = [0.0f32; 12];
+        let mut expanded = [false; 12];
         cum_p[0] = 1.0;
 
         // Round 0: Expand root node 0 at `anchor_pos`
@@ -1743,7 +1913,7 @@ impl MtpDrafter {
         meta.anc_masks[0] = 1;
         meta.kv_slots[0]  = anchor_pos as i32;
         meta.rope_pos[0]  = anchor_pos as i32;
-        let r0 = self.forward_tree_step(rt, cfg, 1, &[None], d_r_anchor, &emb_buf[..h], anchor_pos, 1, &meta, &[0])?;
+        let r0 = self.forward_tree_step(rt, cfg, slot_id, 1, &[None], d_r_anchor, &emb_buf[..h], anchor_pos, 1, &meta, &[0], band)?;
         expanded[0] = true;
         let (t1, p1, t2, p2) = r0[0];
         if p1 >= keep_p && tree.tokens.len() < max_nodes {
@@ -1753,6 +1923,8 @@ impl MtpDrafter {
             tree.depths[idx] = 1;
             tree.anc_masks[idx] = tree.anc_masks[0] | (1 << idx);
             cum_p[idx] = p1;
+            tree.cum_p[idx] = p1;
+            if let Some(&tb) = self.tok_band_lut.get(t1 as usize) { if tb > band { band = tb; } }
         }
         if p1 < fork_p1 && p2 >= fork_p2 && t2 != t1 && p2 >= keep_p && tree.tokens.len() < max_nodes {
             let idx = tree.tokens.len();
@@ -1761,18 +1933,24 @@ impl MtpDrafter {
             tree.depths[idx] = 1;
             tree.anc_masks[idx] = tree.anc_masks[0] | (1 << idx);
             cum_p[idx] = p2;
+            tree.cum_p[idx] = p2;
+            if let Some(&tb) = self.tok_band_lut.get(t2 as usize) { if tb > band { band = tb; } }
         }
 
-        // Rounds 1..max_rounds (+ Pass #27/#28 Smart Script-Aware Cascade Spine + v12.0 DualConf Cost-Aware Pruning!)
+        // Dual-V100 Measured 12-Node TreeWY Renewal-Rate Cost Model (T(1)=15.2ms, +2.40ms/node -> 0.165, +0.48ms/round -> 0.032):
         let dual_conf_on = std::env::var("QD_DUAL_CONF").map(|v| v != "0").unwrap_or(true);
-        let gate = DualConfTreeGate::default();
+        let gate = DualConfTreeGate {
+            node_cost: std::env::var("QD_TREE_NODE_COST").ok().and_then(|s| s.parse().ok()).unwrap_or(0.165),
+            round_cost: std::env::var("QD_TREE_ROUND_COST").ok().and_then(|s| s.parse().ok()).unwrap_or(0.032),
+            expected_child_p: 0.78,
+        };
         let mut expected_toks = 1.0f32;
         for i in 1..tree.tokens.len() {
             expected_toks += cum_p[i];
         }
-        let default_spine_p = if self.vocab_band == 0 { 0.58f32 } else { 0.72f32 };
+        let default_spine_p = if band == 0 { 0.48f32 } else { 0.60f32 };
         let spine_p: f32 = std::env::var("QD_TREE_SPINE_P").ok().and_then(|s| s.parse().ok()).unwrap_or(default_spine_p);
-        let max_spine_rounds = max_rounds + 1;
+        let max_spine_rounds = max_rounds + 2;
         for round in 1..max_spine_rounds {
             if tree.tokens.len() >= max_nodes {
                 break;
@@ -1790,7 +1968,7 @@ impl MtpDrafter {
             if dual_conf_on && round >= 2 && !gate.should_expand_round(expected_toks, tree.tokens.len(), round, frontier[0].1) {
                 break;
             }
-            if round >= max_rounds && (frontier.len() > 1 || frontier[0].1 < spine_p || tree.tokens.len() >= 7) {
+            if round >= max_rounds && (frontier.len() > 1 || frontier[0].1 < spine_p || tree.tokens.len() >= max_nodes) {
                 break;
             }
             let rem_slots = max_nodes - tree.tokens.len();
@@ -1811,10 +1989,10 @@ impl MtpDrafter {
                 meta_r.rope_pos[bi]  = (anchor_pos + tree.depths[nid] as usize) as i32;
                 max_slot_idx = max_slot_idx.max(nid);
             }
-            let tree_len = (max_slot_idx + 1).max(tree.tokens.len()).min(8);
+            let tree_len = (max_slot_idx + 1).max(tree.tokens.len()).min(12);
             let res = self.forward_tree_step(
-                rt, cfg, b, &r_srcs[..b], d_r_anchor, &emb_buf[..b * h],
-                anchor_pos, tree_len, &meta_r, &dsts[..b],
+                rt, cfg, slot_id, b, &r_srcs[..b], d_r_anchor, &emb_buf[..b * h],
+                anchor_pos, tree_len, &meta_r, &dsts[..b], band,
             )?;
 
             let mut cands: Vec<(usize, u32, f32)> = Vec::with_capacity(4);
@@ -1843,10 +2021,81 @@ impl MtpDrafter {
                 tree.depths[idx] = tree.depths[parent_id] + 1;
                 tree.anc_masks[idx] = tree.anc_masks[parent_id] | (1 << idx);
                 cum_p[idx] = cp;
+                tree.cum_p[idx] = cp;
                 expected_toks += cp;
+                if let Some(&tb) = self.tok_band_lut.get(tok as usize) { if tb > band { band = tb; } }
             }
         }
         Ok(tree)
+    }
+
+    /// Zero-VRAM High-Confidence Cascade Extension (`K = 8..11`, `S = 9..12`, TVD = 0):
+    /// Called ONLY when `draft_tree_slot` produced a pure linear 8-node spine (`depths[7] == 7`)
+    /// with high cumulative confidence (`cum_p[7] >= 0.45`, e.g. JSON/Code boilerplate!).
+    /// Reuses `self.d_r_tree[6]` & already-populated MTP KV at `anchor_pos..anchor_pos+6` directly!
+    #[allow(clippy::too_many_arguments)]
+    pub fn continue_linear_from_tree_leaf<F>(
+        &mut self,
+        rt: &CudaRuntime,
+        cfg: &Qwen4ExpConfig,
+        slot_id: usize,
+        tree: &DraftTree,
+        anchor_pos: usize,
+        max_total_k: usize,
+        min_keep_cum_p: f32,
+        min_cont_cum_p: f32,
+        mut lookup_emb: F,
+    ) -> Result<(Vec<u32>, Vec<f32>)>
+    where
+        F: FnMut(u32, &mut [f32]) -> Result<()>,
+    {
+        let mut extra_toks: Vec<u32> = Vec::new();
+        let mut extra_confs: Vec<f32> = Vec::new();
+        if tree.tokens.len() != 8
+            || tree.depths[7] != 7
+            || max_total_k <= 7
+            || slot_id >= self.max_slots
+            || anchor_pos + max_total_k >= self.max_ctx
+        {
+            return Ok((extra_toks, extra_confs));
+        }
+        let hc_dim = cfg.hc_count * cfg.embedding_length;
+        let h = cfg.embedding_length;
+        let mut emb_buf = vec![0.0f32; h];
+        let mut cur_tok = tree.tokens[7];
+        let mut cur_cum_p = tree.cum_p[7];
+        let mut band: u8 = 0;
+        for &t in &tree.tokens {
+            if let Some(&tb) = self.tok_band_lut.get(t as usize) {
+                if tb > band { band = tb; }
+            }
+        }
+        let extra_steps = (max_total_k - 7).min(4);
+        for s in 0..extra_steps {
+            lookup_emb(cur_tok, &mut emb_buf)?;
+            let r_in = if s == 0 {
+                unsafe { self.d_r_tree.add(6 * hc_dim) as *const f32 }
+            } else {
+                self.d_r as *const f32
+            };
+            let pos = anchor_pos + 7 + s;
+            let res = self.forward_batch_slots(rt, cfg, &[slot_id], r_in, &emb_buf, &[pos], band)?;
+            let (tok, prob) = res[0];
+            cur_cum_p *= prob;
+            if prob < 0.72 || cur_cum_p < min_keep_cum_p {
+                break;
+            }
+            extra_toks.push(tok);
+            extra_confs.push(prob);
+            cur_tok = tok;
+            if let Some(&tb) = self.tok_band_lut.get(tok as usize) {
+                if tb > band { band = tb; }
+            }
+            if cur_cum_p < min_cont_cum_p {
+                break;
+            }
+        }
+        Ok((extra_toks, extra_confs))
     }
 
     /// Gather Target's accepted tree-path residuals `d_h4[path[0..cnt]]` and append to MTP KV at `start_pos..start_pos+cnt`.
@@ -1860,8 +2109,22 @@ impl MtpDrafter {
         emb_host: &[f32],
         start_pos: usize,
     ) -> Result<()> {
+        self.append_kv_from_nodes_slot(rt, cfg, 0, d_h4_base, node_indices, emb_host, start_pos)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_kv_from_nodes_slot(
+        &mut self,
+        rt: &CudaRuntime,
+        cfg: &Qwen4ExpConfig,
+        slot_id: usize,
+        d_h4_base: *const f32,
+        node_indices: &[usize],
+        emb_host: &[f32],
+        start_pos: usize,
+    ) -> Result<()> {
         let cnt = node_indices.len();
-        if cnt == 0 || cnt > 8 {
+        if cnt == 0 || cnt > 12 || slot_id >= self.max_slots {
             return Ok(());
         }
         let g = self.gpu_slot;
@@ -1872,7 +2135,7 @@ impl MtpDrafter {
             rt.memcpy_d2d(g, dst as *mut c_void, src as *const c_void, hc_dim * 4)?;
         }
         let d_r_self = self.d_r as *const f32;
-        self.forward_rows(rt, cfg, d_r_self, emb_host, cnt, start_pos, false)?;
+        self.forward_rows_slot(rt, cfg, slot_id, d_r_self, emb_host, cnt, start_pos, false)?;
         Ok(())
     }
 
@@ -1895,7 +2158,7 @@ impl MtpDrafter {
         let lr = cfg.hc_low_rank;
         let eps = cfg.rms_norm_eps;
 
-        if t <= 7 {
+        if t <= 12 {
             let write_q8 = w_down.dtype == TensorDType::Q8_0Soa;
             rt.gr_inject_norm_q8_mt(
                 g, self.d_r,

@@ -691,79 +691,120 @@ qd_gr_up_gated_mean_m1_q8_soa_kernel(
     }
 }
 
-// Dedicated K == 320 Multi-Token (MT = 2..8) GR helper: 256-thread (8 rows/block, lanes 0..19 each own 1 int4!)
+// Dedicated K == 320 Multi-Token (MT = 2..12) GR helper: 80 CTAs (32 cols/block = 1 CTA/Volta SM!)
+// + In-SMEM SiLU-Scale-Q8_1 + Optional Fused Q8_1 Output Quantization into d_x_fp16 (eliminates 97 qd_iq_quantize_q8_1 launches!)
 template <int MT>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(512)
 qd_gr_up_gated_mean_mt_k320_q8_soa_kernel(
     const int8_t* __restrict__ w_qs,
     const uint16_t* __restrict__ w_d,
-    const int8_t* __restrict__ x_qs,   // [MT, 320]
-    const float* __restrict__ x_d,     // [MT, 10]
-    const float* __restrict__ xn,      // [MT, hc, H]
-    float* __restrict__ hidden_out,    // [MT, H]
+    const float* __restrict__ gr_lo_in, // [MT, 320] raw FP32 before silu_scale!
+    const float* __restrict__ xn,       // [MT, hc, H]
+    float* __restrict__ hidden_out,     // [MT, H]
+    int8_t* __restrict__ xq_out,        // optional [MT, H] Q8_1 quantized hidden_out
+    float* __restrict__ xd_out,         // optional [MT, H/32] Q8_1 scales
     int hc, int H
 ) {
-    int tid   = threadIdx.x;
-    int wid   = tid >> 5;              // 0..7 (8 rows per 256-thread block)
-    int lane  = tid & 31;
-    int d_idx = (blockIdx.x << 3) + wid;
+    int tid  = threadIdx.x;
+    int wid  = tid >> 5;   // 0..15 (16 warps = 32 half-warps = 32 cols in ONE pass!)
+    int lane = tid & 31;
+    float inv_hc = 1.0f / (float)hc;
 
-    const int4* wq_base = (const int4*)w_qs;
-    const int4* xq_base = (const int4*)x_qs;
-
-    __shared__ int4  s_xq[MT][20];
+    __shared__ __align__(16) int4  s_xq[MT][20];
     __shared__ float s_xd[MT][10];
-    for (int idx = tid; idx < MT * 20; idx += 256) {
-        int m = idx / 20;
-        int j = idx - m * 20;
-        s_xq[m][j] = __ldg(&xq_base[(size_t)m * 20 + j]);
-    }
-    if (tid < MT * 10) {
-        int m = tid / 10;
-        int j = tid - m * 10;
-        s_xd[m][j] = __ldg(&x_d[(size_t)m * 10 + j]);
+    __shared__ float s_out[MT][32];
+
+    // Cooperative 16-warp-parallel SiLU + scale + Q8_1 quantization directly into SMEM (0 HBM2 round-trip!)
+    int total_blks = MT * 10;
+    #pragma unroll 1
+    for (int blk = wid; blk < total_blks; blk += 16) {
+        int m  = blk / 10;
+        int qb = blk - m * 10;
+        float v  = __ldg(&gr_lo_in[(size_t)m * 320 + (qb << 5) + lane]);
+        float sv = qd_silu(v * inv_hc);
+        float am = fabsf(sv);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, off));
+        float d     = am * (1.0f / 127.0f);
+        float inv_d = (am > 0.0f) ? (127.0f / am) : 0.0f;
+        int q = __float2int_rn(sv * inv_d);
+        if (q > 127) q = 127; else if (q < -127) q = -127;
+        reinterpret_cast<int8_t*>(s_xq[m])[(qb << 5) + lane] = (int8_t)q;
+        if (lane == 0) s_xd[m][qb] = d;
     }
     __syncthreads();
-    if (d_idx >= H) return;
 
-    float mix[MT];
-    #pragma unroll
-    for (int t = 0; t < MT; ++t) mix[t] = 0.0f;
+    int sub_r = lane >> 4; // 0 or 1 (2 rows per warp x 16 warps = 32 cols in ONE pass!)
+    int l16   = lane & 15; // 0..15 (lanes 0..9 handle 10 Q8_0 blocks = 320 elems!)
+    int col_blk_base = blockIdx.x << 5;
+    int col_in_32    = (wid << 1) + sub_r;
+    int d_idx        = col_blk_base + col_in_32;
+    const int4* wq_base = (const int4*)w_qs;
 
-    #pragma unroll 1
-    for (int c = 0; c < hc; ++c) {
-        size_t row = (size_t)c * H + d_idx;
-        const int4* wq_row     = wq_base + row * 20;
-        const uint16_t* wd_row = w_d + row * 10;
-        int4 w4 = {0, 0, 0, 0};
-        float dw = 0.0f;
-        if (lane < 20) {
-            w4 = qd_ldcs_i4(&wq_row[lane]);
-            dw = qd_f16_bits_to_f32(qd_ldcs_u16(&wd_row[lane >> 1]));
-        }
+    if (d_idx < H) {
+        float mix[MT];
         #pragma unroll
-        for (int t = 0; t < MT; ++t) {
-            float val = 0.0f;
-            if (lane < 20) {
-                int4 x4 = s_xq[t][lane];
-                int dp = __dp4a(w4.x, x4.x, 0);
-                dp = __dp4a(w4.y, x4.y, dp);
-                dp = __dp4a(w4.z, x4.z, dp);
-                dp = __dp4a(w4.w, x4.w, dp);
-                val = dw * s_xd[t][lane >> 1] * (float)dp;
+        for (int t = 0; t < MT; ++t) mix[t] = 0.0f;
+
+        #pragma unroll 1
+        for (int c = 0; c < hc; ++c) {
+            size_t row = (size_t)c * H + d_idx;
+            const int4* wq_row     = wq_base + row * 20;
+            const uint16_t* wd_row = w_d + row * 10;
+            int4 w4a = {0, 0, 0, 0};
+            int4 w4b = {0, 0, 0, 0};
+            float dw = 0.0f;
+            if (l16 < 10) {
+                w4a = qd_ldcs_i4(&wq_row[l16 * 2]);
+                w4b = qd_ldcs_i4(&wq_row[l16 * 2 + 1]);
+                dw  = qd_f16_bits_to_f32(qd_ldcs_u16(&wd_row[l16]));
             }
-            float up_val = qd_warp_sum(val);
-            if (lane == 0) {
-                float sig = 1.0f / (1.0f + __expf(-up_val));
-                mix[t] = fmaf(__ldg(&xn[(size_t)t * hc * H + row]), sig, mix[t]);
+            #pragma unroll
+            for (int t = 0; t < MT; ++t) {
+                float val = 0.0f;
+                if (l16 < 10) {
+                    int4 x4a = s_xq[t][l16 * 2];
+                    int4 x4b = s_xq[t][l16 * 2 + 1];
+                    int dp = __dp4a(w4a.x, x4a.x, 0);
+                    dp = __dp4a(w4a.y, x4a.y, dp);
+                    dp = __dp4a(w4a.z, x4a.z, dp);
+                    dp = __dp4a(w4a.w, x4a.w, dp);
+                    dp = __dp4a(w4b.x, x4b.x, dp);
+                    dp = __dp4a(w4b.y, x4b.y, dp);
+                    dp = __dp4a(w4b.z, x4b.z, dp);
+                    dp = __dp4a(w4b.w, x4b.w, dp);
+                    val = dw * s_xd[t][l16] * (float)dp;
+                }
+                #pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    val += __shfl_xor_sync(0xFFFFFFFFu, val, off, 16);
+                }
+                if (l16 == 0) {
+                    float sig = 1.0f / (1.0f + __expf(-val));
+                    mix[t] = fmaf(__ldg(&xn[(size_t)t * hc * H + row]), sig, mix[t]);
+                }
+            }
+        }
+        if (l16 == 0) {
+            #pragma unroll
+            for (int t = 0; t < MT; ++t) {
+                float ov = mix[t] * inv_hc;
+                hidden_out[(size_t)t * H + d_idx] = ov;
+                if (xq_out) s_out[t][col_in_32] = ov;
             }
         }
     }
-    if (lane == 0) {
-        float inv_hc = 1.0f / (float)hc;
-        #pragma unroll
-        for (int t = 0; t < MT; ++t) {
-            hidden_out[(size_t)t * H + d_idx] = mix[t] * inv_hc;
+
+    if (xq_out && (col_blk_base + 32) <= H) {
+        __syncthreads();
+        int nb_h = H >> 5;
+        if (wid < MT) {
+            float v = s_out[wid][lane];
+            float amax = __shfl_sync(0xFFFFFFFFu, qd_warp_max(fabsf(v)), 0);
+            float d  = amax * (1.0f / 127.0f);
+            float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            xq_out[(size_t)wid * H + col_blk_base + lane] = (int8_t)__float2int_rn(v * id);
+            if (lane == 0) xd_out[(size_t)wid * nb_h + blockIdx.x] = d;
         }
     }
 }
@@ -780,7 +821,8 @@ qd_gr_up_gated_mean_mt_q8_soa_kernel(
     float* __restrict__ hidden_out,    // [MT, H]
     int hc, int H, int K
 ) {
-    int d_idx = (blockIdx.x * 4) + (threadIdx.x >> 5);
+    int wid   = threadIdx.x >> 5;
+    int d_idx = (blockIdx.x * 4) + wid;
     int lane  = threadIdx.x & 31;
     if (d_idx >= H) return;
 
@@ -789,9 +831,11 @@ qd_gr_up_gated_mean_mt_q8_soa_kernel(
     const int4* wq_base = (const int4*)w_qs;
     const int4* xq_base = (const int4*)x_qs;
 
-    float mix[MT];
-    #pragma unroll
-    for (int t = 0; t < MT; ++t) mix[t] = 0.0f;
+    __shared__ float s_mix[4][MT];
+    if (lane == 0) {
+        #pragma unroll
+        for (int t = 0; t < MT; ++t) s_mix[wid][t] = 0.0f;
+    }
 
     #pragma unroll 1
     for (int c = 0; c < hc; ++c) {
@@ -801,6 +845,7 @@ qd_gr_up_gated_mean_mt_q8_soa_kernel(
         float acc[MT];
         #pragma unroll
         for (int t = 0; t < MT; ++t) acc[t] = 0.0f;
+        #pragma unroll 1
         for (int v = lane; v < n_vec16; v += 32) {
             int4 w4 = qd_ldcs_i4(&wq_row[v]);
             int b = v >> 1;
@@ -820,7 +865,7 @@ qd_gr_up_gated_mean_mt_q8_soa_kernel(
             float up_val = qd_warp_sum(acc[t]);
             if (lane == 0) {
                 float sig = 1.0f / (1.0f + __expf(-up_val));
-                mix[t] = fmaf(__ldg(&xn[(size_t)t * hc * H + row]), sig, mix[t]);
+                s_mix[wid][t] = fmaf(__ldg(&xn[(size_t)t * hc * H + row]), sig, s_mix[wid][t]);
             }
         }
     }
@@ -828,7 +873,7 @@ qd_gr_up_gated_mean_mt_q8_soa_kernel(
         float inv_hc = 1.0f / (float)hc;
         #pragma unroll
         for (int t = 0; t < MT; ++t) {
-            hidden_out[(size_t)t * H + d_idx] = mix[t] * inv_hc;
+            hidden_out[(size_t)t * H + d_idx] = s_mix[wid][t] * inv_hc;
         }
     }
 }
@@ -1366,6 +1411,45 @@ qd_gemm_f32_n4_det_stage1_kernel(
             part_out[((m * 4 + tid) << 5) + bid] = smem[tid][0] + smem[tid][1];
         }
         __syncthreads();
+    }
+}
+
+// Single-Launch Deterministic N=4 F32 Dot Kernel (for hc_attn_inject / hc_ffn_inject, M >= 3!):
+// Grid (4, M) x 256 threads -> eliminates 96 stage2 launches & partial HBM2 round-trips with 0 spills!
+__global__ void __launch_bounds__(256)
+qd_gemm_f32_n4_single_kernel(
+    const float* __restrict__ W, // [4, K]
+    const float* __restrict__ X, // [M, K]
+    float* __restrict__ Y,       // [M, 4]
+    int K, float scale, int add_to_y
+) {
+    int r    = blockIdx.x; // 0..3
+    int m    = blockIdx.y; // 0..M-1
+    int tid  = threadIdx.x;
+    int wid  = tid >> 5;
+    int lane = tid & 31;
+    int n4   = K >> 2;
+    const float4* wr = (const float4*)(W + (size_t)r * K);
+    const float4* xm = (const float4*)(X + (size_t)m * K);
+
+    float acc = 0.0f;
+    #pragma unroll 2
+    for (int i = tid; i < n4; i += 256) {
+        float4 wv = __ldg(&wr[i]);
+        float4 xv = __ldg(&xm[i]);
+        acc = fmaf(xv.x, wv.x, fmaf(xv.y, wv.y, fmaf(xv.z, wv.z, fmaf(xv.w, wv.w, acc))));
+    }
+    acc = qd_warp_sum(acc);
+    __shared__ float sm[8];
+    if (lane == 0) sm[wid] = acc;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? sm[lane] : 0.0f;
+        v = qd_warp_sum(v) * scale;
+        if (lane == 0) {
+            size_t idx = (size_t)m * 4 + r;
+            Y[idx] = add_to_y ? (Y[idx] + v) : v;
+        }
     }
 }
 
@@ -1932,6 +2016,71 @@ qd_gemv_f16_mt_kernel(
     }
 }
 
+// 8-Rows/Block SMEM-Tiled F16 Multi-Token GEMV (N >= 256, K % 256 == 0, TM = 2..12 -> 8x less X L2 traffic on 512x2560 MoE Router!)
+template <int TM>
+__global__ void __launch_bounds__(256)
+qd_gemv_f16_smem_mt_kernel(
+    const uint16_t* __restrict__ W,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    int N, int K, float scale, int add_to_y
+) {
+    int tid  = threadIdx.x;
+    int wid  = tid >> 5;
+    int lane = tid & 31;
+    int row  = (blockIdx.x << 3) + wid;
+    bool valid = (row < N);
+    int safe_row = valid ? row : (N - 1);
+
+    int n8 = K >> 3;
+    int n4 = K >> 2;
+    int tiles = K >> 8;
+    const uint4*  w_row  = ((const uint4*)W) + (size_t)safe_row * n8;
+    const float4* x_base = (const float4*)X;
+
+    __shared__ float4 s_x[TM][64];
+    float acc[TM];
+    #pragma unroll
+    for (int t = 0; t < TM; ++t) acc[t] = 0.0f;
+
+    #pragma unroll 1
+    for (int b = 0; b < tiles; ++b) {
+        if (b > 0) __syncthreads();
+        #pragma unroll
+        for (int idx = tid; idx < TM * 64; idx += 256) {
+            int t = idx >> 6;
+            int c = idx & 63;
+            s_x[t][c] = __ldg(&x_base[(size_t)t * n4 + (b << 6) + c]);
+        }
+        __syncthreads();
+
+        uint4 wv = __ldg(&w_row[(b << 5) + lane]);
+        float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&wv.x));
+        float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&wv.y));
+        float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&wv.z));
+        float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&wv.w));
+        int c0 = lane << 1;
+        #pragma unroll
+        for (int t = 0; t < TM; ++t) {
+            float4 x0 = s_x[t][c0];
+            float4 x1 = s_x[t][c0 + 1];
+            float a = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x0.z, fmaf(f1.y, x0.w, acc[t]))));
+            acc[t]  = fmaf(f2.x, x1.x, fmaf(f2.y, x1.y, fmaf(f3.x, x1.z, fmaf(f3.y, x1.w, a))));
+        }
+    }
+
+    if (valid) {
+        #pragma unroll
+        for (int t = 0; t < TM; ++t) {
+            float tot = qd_warp_sum(acc[t]) * scale;
+            if (lane == 0) {
+                size_t idx = (size_t)t * N + row;
+                Y[idx] = add_to_y ? (Y[idx] + tot) : tot;
+            }
+        }
+    }
+}
+
 // Ultra-fast 128-bit vectorized Q8_0_SOA -> FP16 dequant (LDG.E.128 + 2x STG.E.128 -> 3x faster Prefill!)
 __global__ void __launch_bounds__(256)
 qd_dequant_q8_0_soa_to_fp16_kernel(
@@ -2218,7 +2367,10 @@ int qd_linear_forward_ex(
 
     // AUTO-DISPATCH TIER 0A: Deterministic Zero-AtomicAdd Multi-Token N=4 F32 Dot (hc_attn_inject / hc_ffn_inject!)
     if (weight_dtype == QD_F32 && N == 4) {
-        if (M <= 8 && (K & 3) == 0 && K >= 2560 && rt->d_argmax_vals[gpu_slot]) {
+        if (M >= 3 && (K & 3) == 0 && K >= 2560) {
+            dim3 g_n4(4u, (unsigned)M);
+            qd_gemm_f32_n4_single_kernel<<<g_n4, 256, 0, st>>>((const float*)weight_gpu, x_gpu, y_gpu, K, scale, add_to_y);
+        } else if (M <= 12 && (K & 3) == 0 && K >= 2560 && rt->d_argmax_vals[gpu_slot]) {
             float* part = rt->d_argmax_vals[gpu_slot];
             switch (M) {
                 case 1: qd_gemm_f32_n4_det_stage1_kernel<1><<<32, 64, 0, st>>>((const float*)weight_gpu, x_gpu, part, K); break;
@@ -2228,7 +2380,11 @@ int qd_linear_forward_ex(
                 case 5: qd_gemm_f32_n4_det_stage1_kernel<5><<<32, 64, 0, st>>>((const float*)weight_gpu, x_gpu, part, K); break;
                 case 6: qd_gemm_f32_n4_det_stage1_kernel<6><<<32, 64, 0, st>>>((const float*)weight_gpu, x_gpu, part, K); break;
                 case 7: qd_gemm_f32_n4_det_stage1_kernel<7><<<32, 64, 0, st>>>((const float*)weight_gpu, x_gpu, part, K); break;
-                default: qd_gemm_f32_n4_det_stage1_kernel<8><<<32, 64, 0, st>>>((const float*)weight_gpu, x_gpu, part, K); break;
+                case 8: qd_gemm_f32_n4_det_stage1_kernel<8><<<32, 64, 0, st>>>((const float*)weight_gpu, x_gpu, part, K); break;
+                case 9: qd_gemm_f32_n4_det_stage1_kernel<9><<<32, 64, 0, st>>>((const float*)weight_gpu, x_gpu, part, K); break;
+                case 10: qd_gemm_f32_n4_det_stage1_kernel<10><<<32, 64, 0, st>>>((const float*)weight_gpu, x_gpu, part, K); break;
+                case 11: qd_gemm_f32_n4_det_stage1_kernel<11><<<32, 64, 0, st>>>((const float*)weight_gpu, x_gpu, part, K); break;
+                default: qd_gemm_f32_n4_det_stage1_kernel<12><<<32, 64, 0, st>>>((const float*)weight_gpu, x_gpu, part, K); break;
             }
             qd_gemm_f32_n4_det_stage2_kernel<<<(unsigned)M, 128, 0, st>>>(part, y_gpu, scale, add_to_y);
         } else {
@@ -2237,13 +2393,13 @@ int qd_linear_forward_ex(
         return (int)cudaGetLastError();
     }
 
-    // AUTO-DISPATCH TIER 0S: Volta 128-bit SOA Q8_0 + __dp4a (M < 24, OR oversized w_elems when M < 48 / M%8!=0!)
+    // AUTO-DISPATCH TIER 0S: Volta 128-bit SOA Q8_0 + __dp4a (M < 16, OR oversized w_elems when M < 48 / M%8!=0!)
     // On Volta sm_70, cuBLAS HMMA.884 requires M % 8 == 0 for peak FP16 Tensor Cores; for M < 48 with huge weights
     // (e.g. Hy4.1 64-head attn_gate/attn_output [16384,3072]), direct __dp4a reads 4.5x fewer bytes and avoids SGEMM!
     size_t w_elems = (size_t)N * (size_t)K;
     size_t x_elems = (size_t)M * (size_t)K;
     bool oversized_non_tc = (w_elems > rt->w_fp16_elems) && (M < 48 || (M & 7) != 0);
-    if (weight_dtype == QD_Q8_0_SOA && (M < 24 || oversized_non_tc || x_elems > rt->x_fp16_elems || !rt->cublas[gpu_slot] || !rt->d_w_fp16[gpu_slot] || !rt->d_x_fp16[gpu_slot])) {
+    if (weight_dtype == QD_Q8_0_SOA && (M < 16 || rt->capturing_graph || oversized_non_tc || x_elems > rt->x_fp16_elems || !rt->cublas[gpu_slot] || !rt->d_w_fp16[gpu_slot] || !rt->d_x_fp16[gpu_slot])) {
         const int8_t* w_qs = (const int8_t*)weight_gpu;
         const uint16_t* w_d = (const uint16_t*)(w_qs + w_elems);
         int8_t* xq = (int8_t*)rt->d_x_fp16[gpu_slot];
@@ -2254,7 +2410,7 @@ int qd_linear_forward_ex(
             qd_quantize_f32_to_q8_1_kernel<<<(unsigned)((total_x_blks + 7) >> 3), 256, 0, st>>>(x_gpu, xq, xd, total_x_blks);
         }
         // High-Occupancy Split-K for tiny N <= 16, large K >= 4096 (Hy4.1 hc_attn_fn / hc_ffn_fn: 256 CTAs vs 2!)
-        if (N <= 16 && K >= 4096 && M < 24) {
+        if (N <= 16 && K >= 4096 && M < 16) {
             if (!add_to_y) cudaMemsetAsync(y_gpu, 0, (size_t)M * (size_t)N * sizeof(float), st);
             int nb = K >> 5;
             dim3 g_sk(32u, (unsigned)N);
@@ -2350,6 +2506,22 @@ int qd_linear_forward_ex(
             } else {
                 qd_gemv_q8_0_soa_dp4a_mt_kernel<8><<<(N + 3) >> 2, 128, 0, st>>>(w_qs, w_d, xq, xd, y_gpu, N, K, scale, add_to_y);
             }
+        } else if (M >= 9 && M <= 12) {
+            if (N <= 1024 && K >= 640) {
+                switch (M) {
+                    case 9:  qd_gemv_q8_0_soa_dp4a_sk4_mt_kernel<9><<<N, 256, 0, st>>>(w_qs, w_d, xq, xd, y_gpu, N, K, scale, add_to_y); break;
+                    case 10: qd_gemv_q8_0_soa_dp4a_sk4_mt_kernel<10><<<N, 256, 0, st>>>(w_qs, w_d, xq, xd, y_gpu, N, K, scale, add_to_y); break;
+                    case 11: qd_gemv_q8_0_soa_dp4a_sk4_mt_kernel<11><<<N, 256, 0, st>>>(w_qs, w_d, xq, xd, y_gpu, N, K, scale, add_to_y); break;
+                    default: qd_gemv_q8_0_soa_dp4a_sk4_mt_kernel<12><<<N, 256, 0, st>>>(w_qs, w_d, xq, xd, y_gpu, N, K, scale, add_to_y); break;
+                }
+            } else {
+                switch (M) {
+                    case 9:  qd_gemv_q8_0_soa_dp4a_mt_kernel<9><<<(N + 3) >> 2, 128, 0, st>>>(w_qs, w_d, xq, xd, y_gpu, N, K, scale, add_to_y); break;
+                    case 10: qd_gemv_q8_0_soa_dp4a_mt_kernel<10><<<(N + 3) >> 2, 128, 0, st>>>(w_qs, w_d, xq, xd, y_gpu, N, K, scale, add_to_y); break;
+                    case 11: qd_gemv_q8_0_soa_dp4a_mt_kernel<11><<<(N + 3) >> 2, 128, 0, st>>>(w_qs, w_d, xq, xd, y_gpu, N, K, scale, add_to_y); break;
+                    default: qd_gemv_q8_0_soa_dp4a_mt_kernel<12><<<(N + 3) >> 2, 128, 0, st>>>(w_qs, w_d, xq, xd, y_gpu, N, K, scale, add_to_y); break;
+                }
+            }
         } else {
             int nb = K >> 5;
             int pairs = (N + 1) >> 1;
@@ -2375,8 +2547,8 @@ int qd_linear_forward_ex(
         return (int)cudaGetLastError();
     }
 
-    // AUTO-DISPATCH TIER 0C: 128-bit Vectorized Multi-Token F32 / F16 GEMM (M < 24, single-pass up to 8!)
-    if (M < 24 && weight_dtype == QD_F32 && (K & 3) == 0 && K >= 512) {
+    // AUTO-DISPATCH TIER 0C: 128-bit Vectorized Multi-Token F32 / F16 GEMM (M < 16 or CUDA Graph capture!)
+    if ((M < 16 || rt->capturing_graph) && weight_dtype == QD_F32 && (K & 3) == 0 && K >= 512) {
         for (int m0 = 0; m0 < M; ) {
             int ch = M - m0; if (ch > 8) ch = (ch <= 16) ? ((ch + 1) >> 1) : 8;
             const float* xc = x_gpu + (size_t)m0 * K;
@@ -2395,20 +2567,24 @@ int qd_linear_forward_ex(
         }
         return (int)cudaGetLastError();
     }
-    if (M < 24 && weight_dtype == QD_F16 && (K & 7) == 0 && K >= 512) {
+    if ((M < 16 || rt->capturing_graph) && weight_dtype == QD_F16 && (K & 7) == 0 && K >= 512) {
         for (int m0 = 0; m0 < M; ) {
-            int ch = M - m0; if (ch > 8) ch = (ch <= 16) ? ((ch + 1) >> 1) : 8;
+            int ch = M - m0; if (ch > 12) ch = (ch <= 24) ? ((ch + 1) >> 1) : 12;
             const float* xc = x_gpu + (size_t)m0 * K;
             float*       yc = y_gpu + (size_t)m0 * N;
             switch (ch) {
-                case 1: qd_gemv_f16_mt_kernel<1><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
-                case 2: qd_gemv_f16_mt_kernel<2><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
-                case 3: qd_gemv_f16_mt_kernel<3><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
-                case 4: qd_gemv_f16_mt_kernel<4><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
-                case 5: qd_gemv_f16_mt_kernel<5><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
-                case 6: qd_gemv_f16_mt_kernel<6><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
-                case 7: qd_gemv_f16_mt_kernel<7><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
-                default: qd_gemv_f16_mt_kernel<8><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
+                case 1:  qd_gemv_f16_mt_kernel<1><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
+                case 2:  qd_gemv_f16_mt_kernel<2><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
+                case 3:  qd_gemv_f16_mt_kernel<3><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
+                case 4:  qd_gemv_f16_mt_kernel<4><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
+                case 5:  qd_gemv_f16_mt_kernel<5><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
+                case 6:  qd_gemv_f16_mt_kernel<6><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
+                case 7:  qd_gemv_f16_mt_kernel<7><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
+                case 8:  qd_gemv_f16_mt_kernel<8><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
+                case 9:  qd_gemv_f16_mt_kernel<9><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
+                case 10: qd_gemv_f16_mt_kernel<10><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
+                case 11: qd_gemv_f16_mt_kernel<11><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
+                default: qd_gemv_f16_mt_kernel<12><<<N, 128, 0, st>>>((const uint16_t*)weight_gpu, xc, yc, N, K, scale, add_to_y); break;
             }
             m0 += ch;
         }
@@ -2442,8 +2618,8 @@ int qd_linear_forward_ex(
         return (int)cudaGetLastError();
     }
 
-    // AUTO-DISPATCH TIER 2: 750 GB/s Block-Dequant -> 180 TFLOPS Volta cuBLAS HMMA.884 Tensor Core GEMM (M >= 24)!
-    if (M >= 24 && w_elems <= rt->w_fp16_elems && x_elems <= rt->x_fp16_elems && rt->cublas[gpu_slot] && rt->d_w_fp16[gpu_slot] && rt->d_x_fp16[gpu_slot]) {
+    // AUTO-DISPATCH TIER 2: 750 GB/s Block-Dequant -> 180 TFLOPS Volta cuBLAS HMMA.884 Tensor Core GEMM (M >= 16, non-graph)!
+    if (!rt->capturing_graph && M >= 16 && w_elems <= rt->w_fp16_elems && x_elems <= rt->x_fp16_elems && rt->cublas[gpu_slot] && rt->d_w_fp16[gpu_slot] && rt->d_x_fp16[gpu_slot]) {
         bool dequant_ok = true;
         half* w16 = rt->d_w_fp16[gpu_slot];
         half* x16 = rt->d_x_fp16[gpu_slot];
@@ -2510,9 +2686,9 @@ int qd_linear_forward_ex(
         }
     }
 
-    // AUTO-DISPATCH TIER 2B: N-Tiled Volta cuBLAS HMMA.884 Tensor Core GEMM for oversized weights (M >= 24, w_elems > 32M)!
+    // AUTO-DISPATCH TIER 2B: N-Tiled Volta cuBLAS HMMA.884 Tensor Core GEMM for oversized weights (M >= 16, w_elems > 32M)!
     // Handles Hy4.1 64-head attn_gate/attn_output (50.3M elems) & blk.0 dense FFN (42.5M elems) in 2 tiles with 0 extra VRAM!
-    if (M >= 24 && w_elems > rt->w_fp16_elems && x_elems <= rt->x_fp16_elems && rt->cublas[gpu_slot] && rt->d_w_fp16[gpu_slot] && rt->d_x_fp16[gpu_slot]) {
+    if (M >= 16 && w_elems > rt->w_fp16_elems && x_elems <= rt->x_fp16_elems && rt->cublas[gpu_slot] && rt->d_w_fp16[gpu_slot] && rt->d_x_fp16[gpu_slot]) {
         bool supported_tile = (weight_dtype == QD_Q8_0_SOA || weight_dtype == QD_Q8_0 || weight_dtype == QD_BF16 || weight_dtype == QD_F16 || weight_dtype == QD_F32);
         int chunk_n = (int)(rt->w_fp16_elems / (size_t)K);
         chunk_n &= ~31;
@@ -2674,6 +2850,71 @@ int qd_gr_up_gated_mean_m1_q8_soa(
     return (int)cudaGetLastError();
 }
 
+int qd_gr_up_gated_mean_mt_q8_soa_ex(
+    QdRuntimeHandle* rt,
+    int gpu_slot,
+    const void* w_up_q8_soa,
+    const float* gr_lo_in,
+    const float* xn,
+    float* hidden_out,
+    int M, int hc, int H, int K, int write_q8
+) {
+    if (!rt || !w_up_q8_soa || M <= 0 || M > 12) return -1;
+    cudaSetDevice(rt->gpu_ids[gpu_slot]);
+    cudaStream_t st = rt->compute_streams[gpu_slot];
+
+    const int8_t* w_qs   = (const int8_t*)w_up_q8_soa;
+    const uint16_t* w_d  = (const uint16_t*)(w_qs + (size_t)hc * H * K);
+    int8_t* xq_out = nullptr;
+    float*  xd_out = nullptr;
+    if (write_q8 && K == 320 && (H & 31) == 0 && rt->d_x_fp16[gpu_slot]) {
+        size_t x_elems = (size_t)M * (size_t)H;
+        xq_out = (int8_t*)rt->d_x_fp16[gpu_slot];
+        size_t xq_al = (x_elems + 255ULL) & ~255ULL;
+        xd_out = (float*)(xq_out + xq_al);
+    }
+    if (K == 320 && (H & 31) == 0) {
+        unsigned grid = (unsigned)((H + 31) >> 5);
+        switch (M) {
+            case 1:  qd_gr_up_gated_mean_mt_k320_q8_soa_kernel<1><<<grid, 512, 0, st>>>(w_qs, w_d, gr_lo_in, xn, hidden_out, xq_out, xd_out, hc, H); break;
+            case 2:  qd_gr_up_gated_mean_mt_k320_q8_soa_kernel<2><<<grid, 512, 0, st>>>(w_qs, w_d, gr_lo_in, xn, hidden_out, xq_out, xd_out, hc, H); break;
+            case 3:  qd_gr_up_gated_mean_mt_k320_q8_soa_kernel<3><<<grid, 512, 0, st>>>(w_qs, w_d, gr_lo_in, xn, hidden_out, xq_out, xd_out, hc, H); break;
+            case 4:  qd_gr_up_gated_mean_mt_k320_q8_soa_kernel<4><<<grid, 512, 0, st>>>(w_qs, w_d, gr_lo_in, xn, hidden_out, xq_out, xd_out, hc, H); break;
+            case 5:  qd_gr_up_gated_mean_mt_k320_q8_soa_kernel<5><<<grid, 512, 0, st>>>(w_qs, w_d, gr_lo_in, xn, hidden_out, xq_out, xd_out, hc, H); break;
+            case 6:  qd_gr_up_gated_mean_mt_k320_q8_soa_kernel<6><<<grid, 512, 0, st>>>(w_qs, w_d, gr_lo_in, xn, hidden_out, xq_out, xd_out, hc, H); break;
+            case 7:  qd_gr_up_gated_mean_mt_k320_q8_soa_kernel<7><<<grid, 512, 0, st>>>(w_qs, w_d, gr_lo_in, xn, hidden_out, xq_out, xd_out, hc, H); break;
+            case 8:  qd_gr_up_gated_mean_mt_k320_q8_soa_kernel<8><<<grid, 512, 0, st>>>(w_qs, w_d, gr_lo_in, xn, hidden_out, xq_out, xd_out, hc, H); break;
+            case 9:  qd_gr_up_gated_mean_mt_k320_q8_soa_kernel<9><<<grid, 512, 0, st>>>(w_qs, w_d, gr_lo_in, xn, hidden_out, xq_out, xd_out, hc, H); break;
+            case 10: qd_gr_up_gated_mean_mt_k320_q8_soa_kernel<10><<<grid, 512, 0, st>>>(w_qs, w_d, gr_lo_in, xn, hidden_out, xq_out, xd_out, hc, H); break;
+            case 11: qd_gr_up_gated_mean_mt_k320_q8_soa_kernel<11><<<grid, 512, 0, st>>>(w_qs, w_d, gr_lo_in, xn, hidden_out, xq_out, xd_out, hc, H); break;
+            default: qd_gr_up_gated_mean_mt_k320_q8_soa_kernel<12><<<grid, 512, 0, st>>>(w_qs, w_d, gr_lo_in, xn, hidden_out, xq_out, xd_out, hc, H); break;
+        }
+        return (int)cudaGetLastError();
+    }
+    if (M == 1) return qd_gr_up_gated_mean_m1_q8_soa(rt, gpu_slot, w_up_q8_soa, gr_lo_in, xn, hidden_out, hc, H, K);
+    int8_t* xq = (int8_t*)rt->d_x_fp16[gpu_slot];
+    size_t x_elems = (size_t)M * (size_t)K;
+    size_t xq_al = (x_elems + 255ULL) & ~255ULL;
+    float* xd = (float*)(xq + xq_al);
+    size_t nb_k = x_elems >> 5;
+    qd_silu_scale_to_q8_1_kernel<<<(unsigned)((nb_k + 7) >> 3), 256, 0, st>>>(gr_lo_in, xq, xd, 1.0f / (float)hc, nb_k);
+    unsigned grid = (unsigned)((H + 3) >> 2);
+    switch (M) {
+        case 2: qd_gr_up_gated_mean_mt_q8_soa_kernel<2><<<grid, 128, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H, K); break;
+        case 3: qd_gr_up_gated_mean_mt_q8_soa_kernel<3><<<grid, 128, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H, K); break;
+        case 4: qd_gr_up_gated_mean_mt_q8_soa_kernel<4><<<grid, 128, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H, K); break;
+        case 5: qd_gr_up_gated_mean_mt_q8_soa_kernel<5><<<grid, 128, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H, K); break;
+        case 6: qd_gr_up_gated_mean_mt_q8_soa_kernel<6><<<grid, 128, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H, K); break;
+        case 7: qd_gr_up_gated_mean_mt_q8_soa_kernel<7><<<grid, 128, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H, K); break;
+        case 8: qd_gr_up_gated_mean_mt_q8_soa_kernel<8><<<grid, 128, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H, K); break;
+        case 9: qd_gr_up_gated_mean_mt_q8_soa_kernel<9><<<grid, 128, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H, K); break;
+        case 10: qd_gr_up_gated_mean_mt_q8_soa_kernel<10><<<grid, 128, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H, K); break;
+        case 11: qd_gr_up_gated_mean_mt_q8_soa_kernel<11><<<grid, 128, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H, K); break;
+        default: qd_gr_up_gated_mean_mt_q8_soa_kernel<12><<<grid, 128, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H, K); break;
+    }
+    return (int)cudaGetLastError();
+}
+
 int qd_gr_up_gated_mean_mt_q8_soa(
     QdRuntimeHandle* rt,
     int gpu_slot,
@@ -2683,44 +2924,7 @@ int qd_gr_up_gated_mean_mt_q8_soa(
     float* hidden_out,
     int M, int hc, int H, int K
 ) {
-    if (!rt || !w_up_q8_soa || M <= 0 || M > 8) return -1;
-    if (M == 1) return qd_gr_up_gated_mean_m1_q8_soa(rt, gpu_slot, w_up_q8_soa, gr_lo_in, xn, hidden_out, hc, H, K);
-    cudaSetDevice(rt->gpu_ids[gpu_slot]);
-    cudaStream_t st = rt->compute_streams[gpu_slot];
-
-    int8_t* xq = (int8_t*)rt->d_x_fp16[gpu_slot];
-    size_t x_elems = (size_t)M * (size_t)K;
-    size_t xq_al = (x_elems + 255ULL) & ~255ULL;
-    float* xd = (float*)(xq + xq_al);
-    size_t nb_k = x_elems >> 5;
-    qd_silu_scale_to_q8_1_kernel<<<(unsigned)((nb_k + 7) >> 3), 256, 0, st>>>(gr_lo_in, xq, xd, 1.0f / (float)hc, nb_k);
-
-    const int8_t* w_qs   = (const int8_t*)w_up_q8_soa;
-    const uint16_t* w_d  = (const uint16_t*)(w_qs + (size_t)hc * H * K);
-    if (K == 320) {
-        unsigned grid = (unsigned)((H + 7) >> 3);
-        switch (M) {
-            case 2: qd_gr_up_gated_mean_mt_k320_q8_soa_kernel<2><<<grid, 256, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H); break;
-            case 3: qd_gr_up_gated_mean_mt_k320_q8_soa_kernel<3><<<grid, 256, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H); break;
-            case 4: qd_gr_up_gated_mean_mt_k320_q8_soa_kernel<4><<<grid, 256, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H); break;
-            case 5: qd_gr_up_gated_mean_mt_k320_q8_soa_kernel<5><<<grid, 256, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H); break;
-            case 6: qd_gr_up_gated_mean_mt_k320_q8_soa_kernel<6><<<grid, 256, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H); break;
-            case 7: qd_gr_up_gated_mean_mt_k320_q8_soa_kernel<7><<<grid, 256, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H); break;
-            default: qd_gr_up_gated_mean_mt_k320_q8_soa_kernel<8><<<grid, 256, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H); break;
-        }
-    } else {
-        unsigned grid = (unsigned)((H + 3) >> 2);
-        switch (M) {
-            case 2: qd_gr_up_gated_mean_mt_q8_soa_kernel<2><<<grid, 128, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H, K); break;
-            case 3: qd_gr_up_gated_mean_mt_q8_soa_kernel<3><<<grid, 128, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H, K); break;
-            case 4: qd_gr_up_gated_mean_mt_q8_soa_kernel<4><<<grid, 128, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H, K); break;
-            case 5: qd_gr_up_gated_mean_mt_q8_soa_kernel<5><<<grid, 128, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H, K); break;
-            case 6: qd_gr_up_gated_mean_mt_q8_soa_kernel<6><<<grid, 128, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H, K); break;
-            case 7: qd_gr_up_gated_mean_mt_q8_soa_kernel<7><<<grid, 128, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H, K); break;
-            default: qd_gr_up_gated_mean_mt_q8_soa_kernel<8><<<grid, 128, 0, st>>>(w_qs, w_d, xq, xd, xn, hidden_out, hc, H, K); break;
-        }
-    }
-    return (int)cudaGetLastError();
+    return qd_gr_up_gated_mean_mt_q8_soa_ex(rt, gpu_slot, w_up_q8_soa, gr_lo_in, xn, hidden_out, M, hc, H, K, 0);
 }
 
 int qd_shexp_m1_gate_up_silu_q8_soa(

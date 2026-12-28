@@ -13,7 +13,7 @@ use qd_model::{
     compute_vis_hash, decode_base64, encode_hy41_multimodal_chat_mrope, BatchRequest,
     BatchStreamEvent, Hy41Engine, PipelineBatchEngine, RgbImage, IMAGE_PLACEHOLDER,
 };
-use qd_tokenizer::{Hy41ChatMessage, Hy41ChatToolCall, StreamUtf8Decoder};
+use qd_tokenizer::{BpeTokenizer, Hy41ChatMessage, Hy41ChatToolCall, StreamUtf8Decoder};
 use qd_spec::{resolve_hy41_thinking_budget_ex, GuardAction, ThinkingGuard};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -60,6 +60,100 @@ impl Drop for ActiveReqGuard<'_> {
     }
 }
 
+/// Zero-Fork 5-State Host RAM Pressure Monitor (reads `/proc/meminfo` with 1s cache & hysteresis).
+/// Only rejects new requests (`503 Retry-After: 2`) in `Emergency` (< 4 GiB available, recovers >= 6 GiB).
+struct PressureMonitor {
+    last_check_ms: AtomicU64,
+    avail_mb: AtomicU64,
+    level: AtomicU32, // 0=Nominal, 1=Elevated, 2=High, 3=Critical, 4=Emergency
+}
+
+impl PressureMonitor {
+    fn new() -> Self {
+        let pm = Self {
+            last_check_ms: AtomicU64::new(0),
+            avail_mb: AtomicU64::new(0),
+            level: AtomicU32::new(0),
+        };
+        pm.refresh(true);
+        pm
+    }
+
+    fn parse_proc_meminfo_avail_mb(content: &str) -> Option<u64> {
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    if let Ok(kb) = kb_str.parse::<u64>() {
+                        return Some(kb / 1024);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn next_level_with_hysteresis(prev: u32, avail_mb: u64) -> u32 {
+        // Hysteresis thresholds (MiB):
+        // Enter: Emergency < 4096, Critical < 8192, High < 16384, Elevated < 32768
+        // Exit:  Emergency >= 6144, Critical >= 10240, High >= 20480, Elevated >= 36864
+        if avail_mb < 4096 || (prev >= 4 && avail_mb < 6144) {
+            4
+        } else if avail_mb < 8192 || (prev >= 3 && avail_mb < 10240) {
+            3
+        } else if avail_mb < 16384 || (prev >= 2 && avail_mb < 20480) {
+            2
+        } else if avail_mb < 32768 || (prev >= 1 && avail_mb < 36864) {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn level_name(lv: u32) -> &'static str {
+        match lv {
+            0 => "nominal",
+            1 => "elevated",
+            2 => "high",
+            3 => "critical",
+            _ => "emergency",
+        }
+    }
+
+    fn refresh(&self, force: bool) -> (u32, u64) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let prev_ms = self.last_check_ms.load(Ordering::Relaxed);
+        if !force && now_ms.saturating_sub(prev_ms) < 1000 {
+            return (
+                self.level.load(Ordering::Relaxed),
+                self.avail_mb.load(Ordering::Relaxed),
+            );
+        }
+        self.last_check_ms.store(now_ms, Ordering::Relaxed);
+        #[cfg(target_os = "linux")]
+        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+            if let Some(mb) = Self::parse_proc_meminfo_avail_mb(&text) {
+                self.avail_mb.store(mb, Ordering::Relaxed);
+                let prev = self.level.load(Ordering::Relaxed);
+                let next = Self::next_level_with_hysteresis(prev, mb);
+                self.level.store(next, Ordering::Relaxed);
+                return (next, mb);
+            }
+        }
+        (
+            self.level.load(Ordering::Relaxed),
+            self.avail_mb.load(Ordering::Relaxed),
+        )
+    }
+
+    fn is_emergency(&self) -> bool {
+        let (lv, _) = self.refresh(false);
+        lv >= 4
+    }
+}
+
 struct ServerHandle {
     model_name: String,
     hot_expert_pct: f64,
@@ -71,6 +165,8 @@ struct ServerHandle {
     batch_spec_k: usize,
     cv_scale_bits: Arc<AtomicU32>,
     metrics: Arc<ServerMetrics>,
+    pressure: Arc<PressureMonitor>,
+    tokenizer: Arc<BpeTokenizer>,
     req_tx: Sender<BatchRequest>,
 }
 
@@ -90,6 +186,8 @@ pub fn run_batch_server(mut engine: PipelineBatchEngine, bind_addr: &str) -> std
         batch_spec_k: engine.batch_spec_k,
         cv_scale_bits: Arc::clone(&cv_bits),
         metrics: Arc::new(ServerMetrics::new()),
+        pressure: Arc::new(PressureMonitor::new()),
+        tokenizer: Arc::new(engine.tokenizer.clone()),
         req_tx,
     });
 
@@ -105,7 +203,7 @@ pub fn run_batch_server(mut engine: PipelineBatchEngine, bind_addr: &str) -> std
         handle.vision_enabled,
         handle.hot_expert_pct
     );
-    println!("[QiangDong v1.0.0] Endpoints: /v1/chat/completions | /v1/messages | /v1/models | /v1/control-vector | /health | /metrics");
+    println!("[QiangDong v1.0.0] Endpoints: /v1/chat/completions | /v1/messages | /v1/messages/count_tokens | /v1/models | /tokenize | /detokenize | /v1/control-vector | /health | /metrics");
 
     // Dedicated Continuous Batching Scheduler Thread (owns PipelineBatchEngine -> ZERO mutex blocking!)
     let sched_cv = Arc::clone(&cv_bits);
@@ -356,11 +454,13 @@ fn handle_conn(mut stream: TcpStream, h: Arc<ServerHandle>) -> std::io::Result<(
     match (method, path) {
         ("GET", "/") | ("GET", "/health") => {
             let cv = f32::from_bits(h.cv_scale_bits.load(Ordering::Relaxed));
+            let (p_lv, avail_mb) = h.pressure.refresh(false);
             let resp = format!(
-                r#"{{"status":"ok","engine":"QiangDong-v1.0.0","version":"1.0.0","model":{},"max_slots":{},"max_ctx":{},"slot_concurrent_limit":{},"vision_enabled":{},"split_layer":{},"mtp_k":{},"hot_expert_pct":{:.1},"control_vector_scale":{:.2}}}"#,
+                r#"{{"status":"ok","engine":"QiangDong-v1.0.0","version":"1.0.0","model":{},"max_slots":{},"max_ctx":{},"slot_concurrent_limit":{},"vision_enabled":{},"split_layer":{},"mtp_k":{},"hot_expert_pct":{:.1},"control_vector_scale":{:.2},"host_mem_avail_mb":{},"mem_pressure":"{}"}}"#,
                 JsonValue::String(h.model_name.clone()).to_json_string(),
                 h.max_slots, h.max_ctx, h.slot_concurrent_limit,
-                h.vision_enabled, h.split_layer, h.batch_spec_k, h.hot_expert_pct, cv
+                h.vision_enabled, h.split_layer, h.batch_spec_k, h.hot_expert_pct, cv,
+                avail_mb, PressureMonitor::level_name(p_lv)
             );
             write_json(&mut stream, 200, &resp)
         }
@@ -402,11 +502,67 @@ fn handle_conn(mut stream: TcpStream, h: Arc<ServerHandle>) -> std::io::Result<(
         ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => handle_openai_chat(&mut stream, &body_str, &h),
         ("POST", "/v1/messages") | ("POST", "/messages") => handle_anthropic_messages(&mut stream, &body_str, &h),
         ("POST", "/v1/messages/count_tokens") | ("POST", "/messages/count_tokens") => {
-            let Ok(_) = JsonValue::parse(&body_str) else {
+            let Ok(req) = JsonValue::parse(&body_str) else {
                 return write_json(&mut stream, 400, &json_err("Invalid JSON body"));
             };
-            let est = (body_str.len() / 4).max(1);
-            write_json(&mut stream, 200, &format!(r#"{{"input_tokens":{}}}"#, est))
+            let mut raw_imgs = Vec::new();
+            let mut msgs = parse_anthropic_qwen_messages(&req, &mut raw_imgs).unwrap_or_default();
+            let (tools_json, _) = extract_anthropic_tools_json(&req);
+            if !tools_json.is_empty() {
+                let tb = qwen_render_tools_block(&tools_json);
+                if msgs.first().map(|(r, _)| r.as_str()) == Some("system") {
+                    msgs[0].1 = format!("{}\n\n{}", tb, msgs[0].1);
+                } else {
+                    msgs.insert(0, ("system".into(), tb));
+                }
+            }
+            let exact = if !msgs.is_empty() {
+                h.tokenizer.encode_chat(&msgs, true).len() + raw_imgs.len() * 256
+            } else {
+                (body_str.len() / 4).max(1)
+            };
+            write_json(&mut stream, 200, &format!(r#"{{"input_tokens":{}}}"#, exact))
+        }
+        ("POST", "/tokenize") | ("POST", "/v1/tokenize") => {
+            let Ok(v) = JsonValue::parse(&body_str) else {
+                return write_json(&mut stream, 400, &json_err("Invalid JSON body"));
+            };
+            let text = v
+                .get("content")
+                .or_else(|| v.get("text"))
+                .or_else(|| v.get("prompt"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let add_special = v.get("add_special").and_then(|x| x.as_bool()).unwrap_or(false);
+            let ids = if add_special {
+                h.tokenizer.encode(text)
+            } else {
+                let mut out = Vec::with_capacity(text.len() / 3 + 8);
+                h.tokenizer.encode_plain(text, &mut out);
+                out
+            };
+            let arr: Vec<JsonValue> = ids.iter().map(|&id| JsonValue::Number(id as f64)).collect();
+            let mut root = BTreeMap::new();
+            root.insert("tokens".into(), JsonValue::Array(arr));
+            root.insert("count".into(), JsonValue::Number(ids.len() as f64));
+            write_json(&mut stream, 200, &JsonValue::Object(root).to_json_string())
+        }
+        ("POST", "/detokenize") | ("POST", "/v1/detokenize") => {
+            let Ok(v) = JsonValue::parse(&body_str) else {
+                return write_json(&mut stream, 400, &json_err("Invalid JSON body"));
+            };
+            let arr = v
+                .get("tokens")
+                .or_else(|| v.get("ids"))
+                .and_then(|x| x.as_array());
+            let Some(arr) = arr else {
+                return write_json(&mut stream, 400, &json_err("tokens must be an array of integers"));
+            };
+            let ids: Vec<u32> = arr.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect();
+            let text = h.tokenizer.decode(&ids);
+            let mut root = BTreeMap::new();
+            root.insert("content".into(), JsonValue::String(text));
+            write_json(&mut stream, 200, &JsonValue::Object(root).to_json_string())
         }
         ("OPTIONS", _) => {
             let hdr = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
@@ -422,6 +578,7 @@ fn format_prometheus_metrics(h: &ServerHandle) -> String {
     let rt = h.metrics.requests_total.load(Ordering::Relaxed);
     let et = h.metrics.requests_error_total.load(Ordering::Relaxed);
     let ar = h.metrics.active_requests.load(Ordering::Relaxed);
+    let (p_lv, avail_mb) = h.pressure.refresh(false);
     format!(
         "# HELP qiangdong_prompt_tokens_total Total prompt tokens processed\n\
          # TYPE qiangdong_prompt_tokens_total counter\n\
@@ -449,8 +606,15 @@ fn format_prometheus_metrics(h: &ServerHandle) -> String {
          qiangdong_mtp_k {}\n\
          # HELP qiangdong_hot_expert_pct Percentage of MoE experts resident in HBM2 VRAM\n\
          # TYPE qiangdong_hot_expert_pct gauge\n\
-         qiangdong_hot_expert_pct {:.2}\n",
-        pt, gt, rt, et, ar, h.max_slots, h.max_ctx, h.batch_spec_k, h.hot_expert_pct
+         qiangdong_hot_expert_pct {:.2}\n\
+         # HELP qiangdong_host_mem_available_bytes Host RAM MemAvailable in bytes\n\
+         # TYPE qiangdong_host_mem_available_bytes gauge\n\
+         qiangdong_host_mem_available_bytes {}\n\
+         # HELP qiangdong_mem_pressure_level Host RAM pressure state (0=nominal..4=emergency)\n\
+         # TYPE qiangdong_mem_pressure_level gauge\n\
+         qiangdong_mem_pressure_level {}\n",
+        pt, gt, rt, et, ar, h.max_slots, h.max_ctx, h.batch_spec_k, h.hot_expert_pct,
+        avail_mb.saturating_mul(1024 * 1024), p_lv
     )
 }
 
@@ -679,9 +843,75 @@ fn find_qwen_attr_tag(haystack: &str, tag_prefix: &str) -> Option<(usize, usize)
     None
 }
 
+/// Check whether `s` starts with `<tag` followed by optional spaces/tabs and `'='`.
+#[inline]
+fn starts_with_qwen_attr_tag(s: &str, tag_prefix: &str) -> bool {
+    let Some(tail) = s.strip_prefix(tag_prefix) else { return false; };
+    tail.trim_start_matches([' ', '\t']).starts_with('=')
+}
+
+/// Nested-tag-safe closing `</tool_call>` scanner: skips literal `</tool_call>` inside code/XML
+/// parameters by requiring the preceding non-whitespace text to end with `</function>` or `}`.
+fn find_closing_tool_call_tag(after: &str) -> Option<usize> {
+    let mut first: Option<usize> = None;
+    let mut off = 0usize;
+    while let Some(rel) = after[off..].find("</tool_call>") {
+        let abs = off + rel;
+        if first.is_none() {
+            first = Some(abs);
+        }
+        let before = after[..abs].trim_end();
+        if before.ends_with("</function>") || before.ends_with('}') {
+            return Some(abs);
+        }
+        off = abs + 12;
+    }
+    first
+}
+
+/// Nested-tag-safe closing `</function>` scanner: skips literal `</function>` inside parameter values.
+fn find_closing_function_tag(after_gt: &str) -> Option<usize> {
+    let mut last: Option<usize> = None;
+    let mut off = 0usize;
+    while let Some(rel) = after_gt[off..].find("</function>") {
+        let abs = off + rel;
+        last = Some(abs);
+        let tail = after_gt[abs + 11..].trim_start();
+        if tail.is_empty()
+            || starts_with_qwen_attr_tag(tail, "<function")
+            || tail.starts_with("</tool_call>")
+        {
+            return Some(abs);
+        }
+        off = abs + 11;
+    }
+    last
+}
+
+/// Nested-tag-safe closing `</parameter>` scanner: skips literal `</parameter>` inside code/XML
+/// parameter values by verifying the structural boundary that follows (`<parameter=...`, `</function>`, `</tool_call>`, or EOF).
+fn find_closing_parameter_tag(pbody: &str) -> Option<usize> {
+    let mut last: Option<usize> = None;
+    let mut off = 0usize;
+    while let Some(rel) = pbody[off..].find("</parameter>") {
+        let abs = off + rel;
+        last = Some(abs);
+        let tail = pbody[abs + 12..].trim_start();
+        if tail.is_empty()
+            || starts_with_qwen_attr_tag(tail, "<parameter")
+            || tail.starts_with("</function>")
+            || tail.starts_with("</tool_call>")
+        {
+            return Some(abs);
+        }
+        off = abs + 12;
+    }
+    last
+}
+
 /// Parse Qwen3.8 native `<tool_call><function=name><parameter=k>v</parameter></function></tool_call>`
 /// (and JSON fallback `<tool_call>{"name":...,"arguments":...}</tool_call>`) into structured calls
-/// with strict indentation preservation and JSON-schema type fidelity.
+/// with strict indentation preservation, nested-tag safety, and JSON-schema type fidelity.
 fn qwen_parse_tool_calls_parsed(
     text: &str,
     allowed_tools: &[String],
@@ -712,7 +942,7 @@ fn qwen_parse_tool_calls_parsed(
     while let Some(s_pos) = rest.find("<tool_call>") {
         visible.push_str(&rest[..s_pos]);
         let after = &rest[s_pos + 11..];
-        let Some(e_pos) = after.find("</tool_call>") else {
+        let Some(e_pos) = find_closing_tool_call_tag(after) else {
             // Incomplete / max_tokens-truncated <tool_call>: never emit a partial/corrupted command!
             rest = "";
             break;
@@ -728,7 +958,7 @@ fn qwen_parse_tool_calls_parsed(
                 let Some(gt) = fn_after.find('>') else { break; };
                 let fn_name_raw = fn_after[..gt].trim();
                 let after_gt = &fn_after[gt + 1..];
-                let (fn_body, next_f) = if let Some(fe) = after_gt.find("</function>") {
+                let (fn_body, next_f) = if let Some(fe) = find_closing_function_tag(after_gt) {
                     (&after_gt[..fe], &after_gt[fe + 11..])
                 } else {
                     (after_gt, "")
@@ -743,7 +973,7 @@ fn qwen_parse_tool_calls_parsed(
                     let Some(pgt) = pa.find('>') else { break; };
                     let pname = pa[..pgt].trim().to_string();
                     let pbody = &pa[pgt + 1..];
-                    let Some(pe) = pbody.find("</parameter>") else { break; };
+                    let Some(pe) = find_closing_parameter_tag(pbody) else { break; };
                     let raw_val = strip_single_newline_wrap(&pbody[..pe]);
                     let expected_ty = pschema.and_then(|m| m.get(&pname)).map(|s| s.as_str());
                     let jv = parse_qwen_param_value(raw_val, expected_ty);
@@ -1011,6 +1241,9 @@ fn extract_response_format_hint(req: &JsonValue) -> Option<String> {
 }
 
 fn handle_openai_chat(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) -> std::io::Result<()> {
+    if h.pressure.is_emergency() {
+        return write_json_retry_after(stream, 503, 2, &json_err("Server host memory pressure critical; retry shortly"));
+    }
     let Ok(req) = JsonValue::parse(body_str) else {
         return write_json(stream, 400, &json_err("Invalid JSON body"));
     };
@@ -1420,6 +1653,9 @@ fn handle_openai_chat(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) 
 }
 
 fn handle_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) -> std::io::Result<()> {
+    if h.pressure.is_emergency() {
+        return write_json_retry_after(stream, 503, 2, &json_err("Server host memory pressure critical; retry shortly"));
+    }
     let Ok(req) = JsonValue::parse(body_str) else {
         return write_json(stream, 400, &json_err("Invalid JSON body"));
     };
@@ -1813,6 +2049,15 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &ServerH
     root.insert("stop_reason".into(), JsonValue::String(stop_reason.into()));
     root.insert("usage".into(), JsonValue::Object(usage));
     write_json(stream, 200, &JsonValue::Object(root).to_json_string())
+}
+
+fn write_json_retry_after(stream: &mut TcpStream, status: u16, retry_secs: u64, body: &str) -> std::io::Result<()> {
+    let resp = format!(
+        "HTTP/1.1 {} Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
+        status, body.len(), retry_secs, body
+    );
+    stream.write_all(resp.as_bytes())?;
+    stream.flush()
 }
 
 fn write_json(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
@@ -3987,5 +4232,41 @@ mod tests {
         assert!(extract_response_format_hint(&j_obj).unwrap().contains("JSON object"));
         let j_sch = JsonValue::parse(r#"{"response_format":{"type":"json_schema","json_schema":{"name":"u","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}}}"#).unwrap();
         assert!(extract_response_format_hint(&j_sch).unwrap().contains("\"boolean\""));
+    }
+
+    #[test]
+    fn test_nested_xml_tool_call_and_pressure_monitor() {
+        // Writing code containing literal </parameter>, </function>, </tool_call> MUST NOT truncate!
+        let allowed = vec!["write_file".to_string()];
+        let mut schemas = BTreeMap::new();
+        let mut wf = BTreeMap::new();
+        wf.insert("path".into(), "string".into());
+        wf.insert("content".into(), "string".into());
+        schemas.insert("write_file".into(), wf);
+
+        let code = "fn parse(s: &str) {\n    let a = \"</parameter>\";\n    let b = \"</function>\";\n    let c = \"</tool_call>\";\n}";
+        let raw = format!(
+            "<tool_call>\n<function=write_file>\n<parameter=path>\nparser.rs\n</parameter>\n<parameter=content>\n{}\n</parameter>\n</function>\n</tool_call>",
+            code
+        );
+        let (vis, parsed) = qwen_parse_tool_calls_parsed(&raw, &allowed, &schemas);
+        assert!(vis.is_empty());
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "write_file");
+        assert_eq!(parsed[0].args_obj.get("path").and_then(|v| v.as_str()), Some("parser.rs"));
+        assert_eq!(parsed[0].args_obj.get("content").and_then(|v| v.as_str()), Some(code));
+
+        // PressureMonitor /proc/meminfo parsing + hysteresis state transitions
+        let sample = "MemTotal:       263842000 kB\nMemFree:        12000000 kB\nMemAvailable:   3072000 kB\n";
+        assert_eq!(PressureMonitor::parse_proc_meminfo_avail_mb(sample), Some(3000));
+        // Enters Emergency (< 4096 MiB)
+        let lv = PressureMonitor::next_level_with_hysteresis(0, 3000);
+        assert_eq!(lv, 4);
+        // Stays Emergency at 5000 MiB (hysteresis exit is 6144 MiB)
+        assert_eq!(PressureMonitor::next_level_with_hysteresis(4, 5000), 4);
+        // Recovers to Critical/High at 6500 MiB
+        assert_eq!(PressureMonitor::next_level_with_hysteresis(4, 6500), 3);
+        // Nominal at 64 GiB
+        assert_eq!(PressureMonitor::next_level_with_hysteresis(0, 65536), 0);
     }
 }

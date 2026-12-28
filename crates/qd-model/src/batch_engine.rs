@@ -15,31 +15,36 @@
 //!   + **Short-First Admission (`BYIELD`)** + **256 GB Host RAM Conversation Parking**!
 
 use crate::image::RgbImage;
-use crate::mtp::MtpDrafter;
+use crate::mtp::{DraftTree, MtpDrafter};
 use crate::vision::{encode_multimodal_chat_mrope, Qwen3VlVisionEncoder};
 use qd_core::{ControlVectorConfig, QdError, Qwen4ExpConfig, Result, SamplingParams, TensorDType};
 use qd_io::{ControlVectorData, GgufArchive};
 use qd_kernels::{
-    CudaRuntime, QdBatchStepMeta, QdColdGpuScratch, QdGroupedMoEPlan, QdHotJob, QdM1HotBatch,
-    QdSampleMeta, QdSlotLens8, QdSlotPtrs16, QdSlotPtrs8, SocketColdPool,
+    CudaRuntime, PinnedHostBuf, QdBatchStepMeta, QdColdGpuScratch, QdGroupedMoEPlan, QdHotJob,
+    QdM1HotBatch, QdSampleMeta, QdSlotLens16, QdSlotLens8, QdSlotPtrs16, QdSlotPtrs8, QdTreeMeta, SocketColdPool,
 };
-use qd_spec::{sample_gumbel_max, GuardAction, PromptLookupIndex, ThinkingGuard};
+use qd_spec::{
+    sample_gumbel_max, BilingualSoftLoopGuard, GuardAction, HybridCpuDrafter, SyntaxLexicon,
+    ThinkingGuard,
+};
 use qd_tokenizer::{BpeTokenizer, SteeringAutoShield, StreamUtf8Decoder};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const BATCH_PREFILL_CHUNK: usize = 1024; // v9.5: 2x larger prefill chunk via disjoint StageArena aliasing!
 const MAX_GROUP_SIZE: usize = 4; // 2 groups × 4 slots = 8 concurrent users
-const MAX_BATCH_SPEC_K: usize = 4; // v10.0: up to 4 MTP drafts/user -> S <= 5, M = B*S <= 20!
-const MAX_BATCH_LOGITS: usize = MAX_GROUP_SIZE * (MAX_BATCH_SPEC_K + 1); // 20 rows on final stage
+const MAX_BATCH_SPEC_K: usize = 11; // Zero-VRAM Borrowed-Pool K=11 on C1 (S<=12), K=6 on C2 (S<=7), K=3 on C4 (S<=4)!
+const MAX_BATCH_LOGITS: usize = 24; // Matches QdBatchStepMeta::pos_flat[24] & QdSampleMeta[24]!
 const VRAM_HEADROOM_BYTES: u64 = 480 * 1024 * 1024; // guarantees 24,576/24,576 (100.0%) experts at 512K + Vision + CHUNK=1024!
-const SNAP_HEADROOM_BYTES: u64 = 280 * 1024 * 1024; // post-MTP FP16 GDN snapshot reserve (fits K=3 + exact F16 router + >550 MiB real free!)
-const MAX_PARKED_CONVS: usize = 16;
-const MAX_PARKED_RAM_BYTES: usize = 16 * 1024 * 1024 * 1024; // 16 GiB cap on 256 GB host RAM park cache
+const SNAP_HEADROOM_BYTES: u64 = 240 * 1024 * 1024; // post-MTP FP16 GDN snapshot reserve (fits K=3 + 16K MTP KV + >450 MiB real free!)
+const MAX_PARKED_CONVS: usize = 32;
+const MAX_PARKED_RAM_BYTES: usize = 24 * 1024 * 1024 * 1024; // 24 GiB cap on 256 GB host RAM park cache
+const MAX_PARK_TOKENS: usize = 65_536; // Park conversations up to 64K tokens in Host RAM (0 VRAM!)
 
 const IQ4_NL_LUT_BATCH: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10,
@@ -70,11 +75,18 @@ fn is_q8_dp4a_dtype(dt: TensorDType) -> bool {
 
 #[inline]
 fn can_reuse_x(prev_dt: TensorDType, curr_dt: TensorDType, m: usize) -> bool {
-    if m >= 24 {
+    if m >= 16 {
         prev_dt != TensorDType::W4NL64 && curr_dt != TensorDType::W4NL64
     } else {
         is_q8_dp4a_dtype(prev_dt) && is_q8_dp4a_dtype(curr_dt)
     }
+}
+
+/// Inside CUDA Graph capture, `qd_linear_forward_ex` ALWAYS runs Tier B (`Q8_1` in `d_x_fp16`),
+/// never Tier A (FP16 cuBLAS), even for `m >= 16`! Never reuse `Q8_1` scratch as FP16 for F16 weights.
+#[inline]
+fn can_reuse_x_graph(prev_dt: TensorDType, curr_dt: TensorDType) -> bool {
+    is_q8_dp4a_dtype(prev_dt) && is_q8_dp4a_dtype(curr_dt)
 }
 
 #[inline]
@@ -196,6 +208,7 @@ struct StageArena {
     d_cold_down: [*mut c_void; 2],
     d_step_meta: *mut QdBatchStepMeta,
     d_sample_meta: *mut QdSampleMeta,
+    d_tree_meta: *mut QdTreeMeta,
 }
 
 unsafe impl Send for StageArena {}
@@ -222,9 +235,25 @@ struct PipelineStage {
     d_gdn_ssm_tables: Vec<*mut *mut c_void>,
     d_gdn_conv_snap_tables: Vec<*mut *mut c_void>,
     d_gdn_ssm_snap_tables: Vec<*mut *mut c_void>,
+    // Zero-VRAM Borrowed-Pool GDN snapshot tables (reuses existing slot snapshots for C1 K<=7 & C2 K<=5!)
+    d_gdn_c1_conv_snap_tables: Vec<*mut *mut c_void>,
+    d_gdn_c1_ssm_snap_tables: Vec<*mut *mut c_void>,
+    d_gdn_c2_conv_snap_tables: Vec<*mut *mut c_void>,
+    d_gdn_c2_ssm_snap_tables: Vec<*mut *mut c_void>,
+    c1_conv_snap_flat: Vec<Vec<*mut f32>>,
+    c1_ssm_snap_flat: Vec<Vec<*mut c_void>>,
+    c2_conv_snap_flat: Vec<[Vec<*mut f32>; 2]>,
+    c2_ssm_snap_flat: Vec<[Vec<*mut c_void>; 2]>,
     max_gdn_snaps: usize,
+    c1_gdn_snaps: usize,
+    c2_gdn_snaps: usize,
     all_layers_resident: bool,
-    decode_graphs: HashMap<(usize, usize, u8, u8), *mut c_void>,
+    decode_graphs: std::sync::Mutex<(HashMap<(usize, usize, u8, u8, u8), *mut c_void>, VecDeque<(usize, usize, u8, u8, u8)>)>,
+    prefill_graphs: std::sync::Mutex<(HashMap<(usize, usize, u8, u8, u8), *mut c_void>, VecDeque<(usize, usize, u8, u8, u8)>)>,
+    tree_graphs: (HashMap<(usize, usize, u8, u8), *mut c_void>, VecDeque<(usize, usize, u8, u8)>),
+    // Zero-PCIe VRAM L1 GDN Prefix Checkpoints [vslot][local_gdn_idx] (FP16 SSM -> ~27-34 MiB/slot, 0.06ms restore!)
+    vram_gdn_conv: Vec<Vec<*mut f32>>,
+    vram_gdn_ssm: Vec<Vec<*mut c_void>>,
     // Final stage only: Output GR + 248K LM Head + v12.0 0-ULP Certified Q4->Q6K Coarse Head
     output_weight: Option<StageTensor>,
     output_hc_norm: Option<StageTensor>,
@@ -239,22 +268,27 @@ struct PipelineStage {
 unsafe impl Send for PipelineStage {}
 unsafe impl Sync for PipelineStage {}
 
-/// Host RAM Snapshot of a Conversation's Active GDN + QSA KV State (for `< 50 ms` Multi-Turn Resume!)
+/// Pinned Host RAM Snapshot of a Conversation's Active GDN + QSA KV State (1 contiguous slab/stage = 2 cudaHostAlloc calls total!)
+struct ParkedStageSlab {
+    buf: PinnedHostBuf,
+    n_qsa: usize,
+    n_gdn: usize,
+    active_kv_bytes: usize,
+    conv_bytes: usize,
+    ssm_bytes: usize,
+}
+
 struct ParkedConversation {
     prefix_hash: u64,
     cache_ns: u64,
     prefix_tokens: Vec<u32>,
     last_used_tick: u64,
     approx_bytes: usize,
-    // Per stage -> per local layer -> raw bytes
-    qsa_k_bytes: Vec<Vec<Vec<u8>>>,
-    qsa_v_bytes: Vec<Vec<Vec<u8>>>,
-    gdn_conv_bytes: Vec<Vec<Vec<u8>>>,
-    gdn_ssm_bytes: Vec<Vec<Vec<u8>>>,
-    // Multi-turn MTP KV + anchor continuity (keeps BatchedMTP active on park-cache resume!)
-    mtp_k_bytes: Option<Vec<u8>>,
-    mtp_v_bytes: Option<Vec<u8>>,
-    mtp_anchor_bytes: Option<Vec<u8>>,
+    stage_slabs: Vec<ParkedStageSlab>,
+    // Multi-turn MTP KV + anchor continuity (Arc zero-copy deferred restore AFTER Token #1!)
+    mtp_k_bytes: Option<Arc<Vec<u8>>>,
+    mtp_v_bytes: Option<Arc<Vec<u8>>>,
+    mtp_anchor_bytes: Option<Arc<Vec<u8>>>,
 }
 
 struct ConversationParkCache {
@@ -275,6 +309,14 @@ impl ConversationParkCache {
             h = h.wrapping_mul(0x100000001b3);
         }
         h
+    }
+
+    fn contains_prefix(&self, cache_ns: u64, tokens: &[u32]) -> bool {
+        let hk = Self::hash_tokens(cache_ns, tokens);
+        self.entries
+            .get(&hk)
+            .map(|e| e.cache_ns == cache_ns && e.prefix_tokens == tokens)
+            .unwrap_or(false)
     }
 
     fn find_longest_prefix(&mut self, cache_ns: u64, prompt: &[u32]) -> Option<&ParkedConversation> {
@@ -384,11 +426,19 @@ struct ActiveSlot {
     admitted_at: Instant,
     first_token_at: Option<Instant>,
     is_mega_exclusive: bool,
-    // Batched Native MTP + Zero-VRAM PromptLookup speculative state + adaptive acceptance & cache namespace
+    // Batched Native MTP + Zero-VRAM Hybrid CPU Drafter (PLD/TAGE/RAS/Skeleton) + Bilingual Soft-Loop Guard
     draft_tokens: Vec<u32>,
+    draft_tree: Option<DraftTree>,
     mtp_ready: bool,
     mtp_park_restored: bool,
-    prompt_lookup: PromptLookupIndex,
+    pending_mtp_restore: Option<(Arc<Vec<u8>>, Arc<Vec<u8>>, Arc<Vec<u8>>, usize)>,
+    mtp_skipped_last_step: bool,
+    mtp_skipped_tok: u32,
+    cpu_drafter: HybridCpuDrafter,
+    cpu_drafter_primed: bool,
+    soft_loop: BilingualSoftLoopGuard,
+    early_sys_end: Option<usize>,
+    early_user_end: Option<usize>,
     cache_ns: u64,
     spec_acc_ewma: f32,
     spec_steps: u32,
@@ -438,6 +488,13 @@ pub struct PipelineBatchEngine {
     token_embd_name: String,
     live_cv_scale_bits: AtomicU32,
     park_cache: ConversationParkCache,
+    // Zero-PCIe VRAM L1 Prefix Tracking:
+    // - slot_kv_state[sid]: exact (cache_ns, tokens) currently resident in slot `sid`'s QSA KV VRAM!
+    // - vram_gdn_meta[vslot]: (cache_ns, prefix_hash, last_tick) of FP16 GDN checkpoints resident in VRAM!
+    slot_kv_state: Vec<(u64, Vec<u32>)>,
+    vram_gdn_meta: Vec<(u64, u64, u64)>,
+    vram_gdn_tick: u64,
+    syntax_lexicon: Arc<SyntaxLexicon>,
 }
 
 unsafe impl Send for PipelineBatchEngine {}
@@ -501,14 +558,16 @@ impl PipelineBatchEngine {
             && std::env::var("QD_SPEC_K").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(4) > 0;
         let default_split = if max_seq_len >= 262_144 {
             if vision_path.is_some() {
-                if max_slots <= 4 { 25usize } else { 24usize }
+                // Exact 26/22 Dual-V100 split for --batch 4:
+                // 100.0% Hot Experts + BatchedMTP K=3 (C1 K=11, C2 K=6) + 32K MTP KV + ~1073/379 MiB VRAM headroom!
+                if max_slots <= 4 { 26usize } else { 24usize }
             } else {
-                25usize
+                if max_slots <= 4 { 26usize } else { 25usize }
             }
         } else if want_mtp_early {
             if vision_path.is_none() { 28usize } else { 26usize }
         } else {
-            if vision_path.is_none() { 26usize } else { 25usize }
+            26usize
         };
         let split_layer = if ngpu >= 2 {
             std::env::var("QD_LAYER_SPLIT")
@@ -690,7 +749,8 @@ impl PipelineBatchEngine {
             let d_xn = d_conv_out;
             let d_q_cur = d_conv_out;
             let d_gr_lo = alloc_f32(s_idx, m_max * cfg.hc_low_rank)?;
-            let d_gr_inj = alloc_f32(s_idx, m_max * 4)?;
+            // 2 ping-pong deterministic [M, 4, 4] partial buffers (m_max * 32 floats) for race-free fused hc_inject!
+            let d_gr_inj = alloc_f32(s_idx, m_max * 32)?;
             let d_hidden = alloc_f32(s_idx, m_max * h)?;
             let d_q_full = alloc_f32(s_idx, m_max * 12288)?;
             let d_gr_up = d_q_full;
@@ -738,6 +798,11 @@ impl PipelineBatchEngine {
                     let p = rt.malloc_gpu(s_idx, std::mem::size_of::<QdSampleMeta>())?;
                     rt.memset_zero(s_idx, p, std::mem::size_of::<QdSampleMeta>())?;
                     p as *mut QdSampleMeta
+                },
+                d_tree_meta: {
+                    let p = rt.malloc_gpu(s_idx, std::mem::size_of::<QdTreeMeta>())?;
+                    rt.memset_zero(s_idx, p, std::mem::size_of::<QdTreeMeta>())?;
+                    p as *mut QdTreeMeta
                 },
             };
 
@@ -899,9 +964,10 @@ impl PipelineBatchEngine {
             }
 
             // Load Native Qwen3-VL Vision Encoder onto GPU 0 BEFORE GPU 0 dynamic expert promotion!
-            if s_idx == 0 {
+            let vit_stage = if split_layer >= 26 && ngpu >= 2 { ngpu - 1 } else { 0 };
+            if s_idx == vit_stage {
                 if let Some(ref vp) = vision_path {
-                    match Qwen3VlVisionEncoder::load(&rt, 0, vp) {
+                    match Qwen3VlVisionEncoder::load(&rt, s_idx, vp) {
                         Ok(v) => { vision = Some(v); }
                         Err(e) => { eprintln!("[Vision] Warning: failed to load {}: {}", vp.display(), e); }
                     }
@@ -1070,9 +1136,23 @@ impl PipelineBatchEngine {
                 d_qsa_k_tables, d_qsa_v_tables, d_gdn_conv_tables, d_gdn_ssm_tables,
                 d_gdn_conv_snap_tables: Vec::new(),
                 d_gdn_ssm_snap_tables: Vec::new(),
+                d_gdn_c1_conv_snap_tables: Vec::new(),
+                d_gdn_c1_ssm_snap_tables: Vec::new(),
+                d_gdn_c2_conv_snap_tables: Vec::new(),
+                d_gdn_c2_ssm_snap_tables: Vec::new(),
+                c1_conv_snap_flat: Vec::new(),
+                c1_ssm_snap_flat: Vec::new(),
+                c2_conv_snap_flat: Vec::new(),
+                c2_ssm_snap_flat: Vec::new(),
                 max_gdn_snaps: 0,
+                c1_gdn_snaps: 0,
+                c2_gdn_snaps: 0,
                 all_layers_resident,
-                decode_graphs: HashMap::new(),
+                decode_graphs: std::sync::Mutex::new((HashMap::new(), VecDeque::new())),
+                prefill_graphs: std::sync::Mutex::new((HashMap::new(), VecDeque::new())),
+                tree_graphs: (HashMap::new(), VecDeque::new()),
+                vram_gdn_conv: Vec::new(),
+                vram_gdn_ssm: Vec::new(),
                 output_weight, output_hc_norm, output_hc_down, output_hc_up,
                 cert_head_q4: std::ptr::null_mut(),
                 cert_head_rnorm: std::ptr::null_mut(),
@@ -1098,10 +1178,18 @@ impl PipelineBatchEngine {
 
         if spec_on && want_spec_k > 0 {
             let (free_last, _) = rt.mem_info(last_gpu)?;
-            let mtp_ctx = slot_concurrent_limit.min(8192);
             let kv_row_b = cfg.head_count_kv * (cfg.key_length / 32) * 34;
+            let min_snap_1k: u64 = (max_slots * stages[last_stage_idx].gdn_ssm_states.len() * (1572864 * 2 + 122_880)) as u64;
+            // Size MTP KV up to 16K so <=16K long contexts (e.g. 14.3K) enjoy GPU MTP (~130+ tok/s) with >370 MiB free on GPU 1!
+            let mut mtp_ctx = slot_concurrent_limit.min(16_384);
+            while mtp_ctx > 8_192 {
+                let est = (920 * 1024 * 1024) + (max_slots * mtp_ctx * kv_row_b * 2) as u64;
+                if free_last > est + min_snap_1k * (want_spec_k as u64) + SNAP_HEADROOM_BYTES {
+                    break;
+                }
+                mtp_ctx /= 2;
+            }
             let est_mtp_bytes: u64 = (920 * 1024 * 1024) + (max_slots * mtp_ctx * kv_row_b * 2) as u64;
-            let min_snap_1k: u64 = (max_slots * stages[last_stage_idx].gdn_ssm_states.len() * (1572864 + 122_880)) as u64;
             if free_last > est_mtp_bytes + min_snap_1k + SNAP_HEADROOM_BYTES {
                 let model_dir = if model_path_ref.is_dir() {
                     model_path_ref.to_path_buf()
@@ -1189,6 +1277,109 @@ impl PipelineBatchEngine {
                                     st.d_gdn_conv_snap_tables = d_cs_tbls;
                                     st.d_gdn_ssm_snap_tables = d_ss_tbls;
                                     st.max_gdn_snaps = max_k_fit;
+
+                                    // Zero-VRAM Borrowed-Pool GDN snapshot tables:
+                                    // - C1 pool: borrows all `max_slots * max_k_fit` snapshots -> up to K=7 (0 extra GDN VRAM!)
+                                    // - C2 pool: disjoint Group A (0..half) & Group B (half..max_slots) pools -> up to K=5!
+                                    let half_s = (max_slots / 2).max(1);
+                                    let c1_snaps = (max_slots * max_k_fit).min(MAX_BATCH_SPEC_K);
+                                    let c2_snaps = (half_s * max_k_fit).min((max_slots - half_s).max(1) * max_k_fit).min(MAX_BATCH_SPEC_K);
+                                    let mut d_c1_cs = Vec::with_capacity(n_gdn);
+                                    let mut d_c1_ss = Vec::with_capacity(n_gdn);
+                                    let mut d_c2_cs = Vec::with_capacity(n_gdn);
+                                    let mut d_c2_ss = Vec::with_capacity(n_gdn);
+                                    let mut f_c1_c = Vec::with_capacity(n_gdn);
+                                    let mut f_c1_s = Vec::with_capacity(n_gdn);
+                                    let mut f_c2_c = Vec::with_capacity(n_gdn);
+                                    let mut f_c2_s = Vec::with_capacity(n_gdn);
+                                    for gi in 0..n_gdn {
+                                        let mut all_c: Vec<*mut f32> = Vec::with_capacity(max_slots * max_k_fit);
+                                        let mut all_s: Vec<*mut c_void> = Vec::with_capacity(max_slots * max_k_fit);
+                                        let mut ga_c: Vec<*mut f32> = Vec::new();
+                                        let mut ga_s: Vec<*mut c_void> = Vec::new();
+                                        let mut gb_c: Vec<*mut f32> = Vec::new();
+                                        let mut gb_s: Vec<*mut c_void> = Vec::new();
+                                        for sid in 0..max_slots {
+                                            for stp in 0..max_k_fit {
+                                                let cp = st.gdn_step_conv_snap[gi][sid][stp];
+                                                let sp = st.gdn_step_ssm_snap[gi][sid][stp];
+                                                all_c.push(cp);
+                                                all_s.push(sp);
+                                                if sid < half_s {
+                                                    ga_c.push(cp);
+                                                    ga_s.push(sp);
+                                                } else {
+                                                    gb_c.push(cp);
+                                                    gb_s.push(sp);
+                                                }
+                                            }
+                                        }
+                                        if gb_c.is_empty() {
+                                            gb_c = ga_c.clone();
+                                            gb_s = ga_s.clone();
+                                        }
+                                        all_c.truncate(c1_snaps);
+                                        all_s.truncate(c1_snaps);
+                                        ga_c.truncate(c2_snaps);
+                                        ga_s.truncate(c2_snaps);
+                                        gb_c.truncate(c2_snaps);
+                                        gb_s.truncate(c2_snaps);
+
+                                        let mut c1_tbl_c: Vec<*mut c_void> = Vec::with_capacity(max_slots * c1_snaps);
+                                        let mut c1_tbl_s: Vec<*mut c_void> = Vec::with_capacity(max_slots * c1_snaps);
+                                        for _ in 0..max_slots {
+                                            for i in 0..c1_snaps {
+                                                c1_tbl_c.push(all_c[i] as *mut c_void);
+                                                c1_tbl_s.push(all_s[i]);
+                                            }
+                                        }
+                                        let c1_b = c1_tbl_c.len() * std::mem::size_of::<*mut c_void>();
+                                        let dc1c = rt.malloc_gpu(st.gpu_slot, c1_b)? as *mut *mut c_void;
+                                        let dc1s = rt.malloc_gpu(st.gpu_slot, c1_b)? as *mut *mut c_void;
+                                        rt.upload_bytes(st.gpu_slot, dc1c as *mut c_void, unsafe {
+                                            std::slice::from_raw_parts(c1_tbl_c.as_ptr() as *const u8, c1_b)
+                                        }, false)?;
+                                        rt.upload_bytes(st.gpu_slot, dc1s as *mut c_void, unsafe {
+                                            std::slice::from_raw_parts(c1_tbl_s.as_ptr() as *const u8, c1_b)
+                                        }, false)?;
+                                        d_c1_cs.push(dc1c);
+                                        d_c1_ss.push(dc1s);
+                                        f_c1_c.push(all_c);
+                                        f_c1_s.push(all_s);
+
+                                        let mut c2_tbl_c: Vec<*mut c_void> = Vec::with_capacity(max_slots * c2_snaps);
+                                        let mut c2_tbl_s: Vec<*mut c_void> = Vec::with_capacity(max_slots * c2_snaps);
+                                        for sid in 0..max_slots {
+                                            let (sc, ss) = if sid < half_s { (&ga_c, &ga_s) } else { (&gb_c, &gb_s) };
+                                            for i in 0..c2_snaps {
+                                                c2_tbl_c.push(sc[i] as *mut c_void);
+                                                c2_tbl_s.push(ss[i]);
+                                            }
+                                        }
+                                        let c2_b = c2_tbl_c.len() * std::mem::size_of::<*mut c_void>();
+                                        let dc2c = rt.malloc_gpu(st.gpu_slot, c2_b)? as *mut *mut c_void;
+                                        let dc2s = rt.malloc_gpu(st.gpu_slot, c2_b)? as *mut *mut c_void;
+                                        rt.upload_bytes(st.gpu_slot, dc2c as *mut c_void, unsafe {
+                                            std::slice::from_raw_parts(c2_tbl_c.as_ptr() as *const u8, c2_b)
+                                        }, false)?;
+                                        rt.upload_bytes(st.gpu_slot, dc2s as *mut c_void, unsafe {
+                                            std::slice::from_raw_parts(c2_tbl_s.as_ptr() as *const u8, c2_b)
+                                        }, false)?;
+                                        d_c2_cs.push(dc2c);
+                                        d_c2_ss.push(dc2s);
+                                        f_c2_c.push([ga_c, gb_c]);
+                                        f_c2_s.push([ga_s, gb_s]);
+                                    }
+                                    st.d_gdn_c1_conv_snap_tables = d_c1_cs;
+                                    st.d_gdn_c1_ssm_snap_tables = d_c1_ss;
+                                    st.d_gdn_c2_conv_snap_tables = d_c2_cs;
+                                    st.d_gdn_c2_ssm_snap_tables = d_c2_ss;
+                                    st.c1_conv_snap_flat = f_c1_c;
+                                    st.c1_ssm_snap_flat = f_c1_s;
+                                    st.c2_conv_snap_flat = f_c2_c;
+                                    st.c2_ssm_snap_flat = f_c2_s;
+                                    st.c1_gdn_snaps = c1_snaps;
+                                    st.c2_gdn_snaps = c2_snaps;
                                 }
                                 d_mtp_anchors = alloc_f32(last_gpu, max_slots * cfg.hc_count * h)?;
                                 d_mtp_batch_in = alloc_f32(last_gpu, MAX_GROUP_SIZE * cfg.hc_count * h)?;
@@ -1231,6 +1422,41 @@ impl PipelineBatchEngine {
             }
         }
 
+        // Zero-PCIe VRAM L1 GDN Prefix Cache: allocate up to 2 FP16 GDN checkpoint slots across stages
+        // ONLY when every stage keeps >= 340 MiB free headroom for CUDA Graphs (~0.06ms on-GPU restore vs 6ms PCIe!)
+        let vram_l1_slots: usize = {
+            let conv_b = ((cfg.ssm_conv_kernel - 1) * 10240 * 4) as u64;
+            let ssm_b  = (cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size * 2) as u64;
+            let mut fit = 2usize;
+            for st in &stages {
+                let (fr, _) = rt.mem_info(st.gpu_slot)?;
+                let per_slot = (st.gdn_ssm_states.len() as u64) * (conv_b + ssm_b);
+                let avail = fr.saturating_sub(340 * 1024 * 1024);
+                let here = if per_slot > 0 { (avail / per_slot) as usize } else { 0 };
+                fit = fit.min(here);
+            }
+            fit
+        };
+        if vram_l1_slots > 0 {
+            let conv_elems = (cfg.ssm_conv_kernel - 1) * 10240;
+            let ssm_fp16_bytes = cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size * 2;
+            for st in &mut stages {
+                let n_gdn = st.gdn_ssm_states.len();
+                for _ in 0..vram_l1_slots {
+                    let mut cv = Vec::with_capacity(n_gdn);
+                    let mut sv = Vec::with_capacity(n_gdn);
+                    for _ in 0..n_gdn {
+                        cv.push(alloc_f32(st.gpu_slot, conv_elems)?);
+                        let sp = rt.malloc_gpu(st.gpu_slot, ssm_fp16_bytes)?;
+                        rt.memset_zero(st.gpu_slot, sp, ssm_fp16_bytes)?;
+                        sv.push(sp);
+                    }
+                    st.vram_gdn_conv.push(cv);
+                    st.vram_gdn_ssm.push(sv);
+                }
+            }
+        }
+
         rt.sync_all()?;
         let hot_pct = 100.0 * (total_promoted as f64) / ((cfg.block_count * cfg.expert_count) as f64);
         let (f0, t0_m) = rt.mem_info(0)?;
@@ -1245,6 +1471,12 @@ impl PipelineBatchEngine {
             t0.elapsed().as_secs_f64(),
         );
 
+        // Build model-agnostic SyntaxLexicon ONCE from decoded BPE vocabulary (~250 KiB CPU RAM, 0 VRAM)
+        let decoded_vocab: Vec<String> = (0..tokenizer.id_to_token.len())
+            .map(|id| String::from_utf8_lossy(&tokenizer.decode_token_bytes(id as u32)).into_owned())
+            .collect();
+        let syntax_lexicon = Arc::new(SyntaxLexicon::from_decoded_vocab(&decoded_vocab));
+
         let scale_bits = (if cv_cfg.enabled { cv_cfg.scale } else { 0.0f32 }).to_bits();
         Ok(Self {
             cfg, cv_cfg, archive, tokenizer, rt, stages, max_slots, max_seq_len, slot_concurrent_limit, split_layer,
@@ -1258,6 +1490,10 @@ impl PipelineBatchEngine {
             token_embd_name: "token_embd.weight".into(),
             live_cv_scale_bits: AtomicU32::new(scale_bits),
             park_cache: ConversationParkCache::new(),
+            slot_kv_state: (0..max_slots).map(|_| (0u64, Vec::new())).collect(),
+            vram_gdn_meta: (0..vram_l1_slots).map(|_| (0u64, 0u64, 0u64)).collect(),
+            vram_gdn_tick: 0,
+            syntax_lexicon,
         })
     }
 
@@ -1276,7 +1512,10 @@ impl PipelineBatchEngine {
         if eff == 0.0 { 0u64 } else { eff.to_bits() as u64 }
     }
 
-    fn reset_slot_state(&self, slot_id: usize) -> Result<()> {
+    fn reset_slot_state(&mut self, slot_id: usize) -> Result<()> {
+        if slot_id < self.slot_kv_state.len() {
+            self.slot_kv_state[slot_id].1.clear();
+        }
         let conv_bytes = (self.cfg.ssm_conv_kernel - 1) * 10240 * 4;
         let ssm_bytes = self.cfg.ssm_time_step_rank * self.cfg.ssm_state_size * self.cfg.ssm_state_size * 4;
         for st in &self.stages {
@@ -1289,45 +1528,88 @@ impl PipelineBatchEngine {
     }
 
     fn park_slot(&mut self, slot_id: usize, tokens: &[u32], cache_ns: u64, park_mtp: bool) -> Result<()> {
-        if tokens.len() < 16 || tokens.len() > 8192 || tokens.len() >= self.max_seq_len {
+        // Skip parking short <512-token conversations (avoids 69ms cudaHostAlloc+D2H stall mid-C4
+        // when fresh prefill takes <35ms, while preserving 100% Agent 2.5K & 32K multi-turn reuse!)
+        if tokens.len() < 512 || tokens.len() > MAX_PARK_TOKENS || tokens.len() >= self.max_seq_len {
             return Ok(());
         }
         let conv_bytes = (self.cfg.ssm_conv_kernel - 1) * 10240 * 4;
-        let ssm_bytes = self.cfg.ssm_time_step_rank * self.cfg.ssm_state_size * self.cfg.ssm_state_size * 4;
+        let ssm_elems = self.cfg.ssm_time_step_rank * self.cfg.ssm_state_size * self.cfg.ssm_state_size;
+        let ssm_bytes = ssm_elems * 2; // FP16 parked GDN SSM states: 2x less Host RAM & 2x faster PCIe restore!
         let kv_row_bytes = self.cfg.head_count_kv * (self.cfg.key_length / 32) * 34;
         let active_kv_bytes = tokens.len() * kv_row_bytes;
 
-        let mut qsa_k_bytes = Vec::with_capacity(self.stages.len());
-        let mut qsa_v_bytes = Vec::with_capacity(self.stages.len());
-        let mut gdn_conv_bytes = Vec::with_capacity(self.stages.len());
-        let mut gdn_ssm_bytes = Vec::with_capacity(self.stages.len());
+        // 1 contiguous PinnedHostBuf per stage (2 cudaHostAlloc calls total instead of 96 -> ~25x faster parking!)
+        let mut stage_slabs: Vec<ParkedStageSlab> = self.stages.iter().map(|st| {
+            let n_qsa = st.qsa_k_cache.len();
+            let n_gdn = st.gdn_conv_states.len();
+            let total = n_qsa * active_kv_bytes * 2 + n_gdn * (conv_bytes + ssm_bytes);
+            ParkedStageSlab {
+                buf: PinnedHostBuf::alloc_zeroed(total),
+                n_qsa,
+                n_gdn,
+                active_kv_bytes,
+                conv_bytes,
+                ssm_bytes,
+            }
+        }).collect();
 
-        for st in &self.stages {
-            let mut sk = Vec::with_capacity(st.qsa_k_cache.len());
-            let mut sv = Vec::with_capacity(st.qsa_v_cache.len());
-            for qi in 0..st.qsa_k_cache.len() {
-                let mut kb = vec![0u8; active_kv_bytes];
-                let mut vb = vec![0u8; active_kv_bytes];
-                self.rt.download_bytes(st.gpu_slot, &mut kb, st.qsa_k_cache[qi][slot_id])?;
-                self.rt.download_bytes(st.gpu_slot, &mut vb, st.qsa_v_cache[qi][slot_id])?;
-                sk.push(kb);
-                sv.push(vb);
-            }
-            let mut sc = Vec::with_capacity(st.gdn_conv_states.len());
-            let mut ss = Vec::with_capacity(st.gdn_ssm_states.len());
-            for gi in 0..st.gdn_conv_states.len() {
-                let mut cb = vec![0u8; conv_bytes];
-                let mut sb = vec![0u8; ssm_bytes];
-                self.rt.download_bytes(st.gpu_slot, &mut cb, st.gdn_conv_states[gi][slot_id] as *const c_void)?;
-                self.rt.download_bytes(st.gpu_slot, &mut sb, st.gdn_ssm_states[gi][slot_id] as *const c_void)?;
-                sc.push(cb);
-                ss.push(sb);
-            }
-            qsa_k_bytes.push(sk);
-            qsa_v_bytes.push(sv);
-            gdn_conv_bytes.push(sc);
-            gdn_ssm_bytes.push(ss);
+        let prefix_hash = ConversationParkCache::hash_tokens(cache_ns, tokens);
+        if slot_id < self.slot_kv_state.len() {
+            self.slot_kv_state[slot_id] = (cache_ns, tokens.to_vec());
         }
+        let vslot_opt: Option<usize> = if !self.vram_gdn_meta.is_empty() {
+            let chosen = self.vram_gdn_meta.iter().position(|&(ns, h, tk)| tk > 0 && ns == cache_ns && h == prefix_hash)
+                .or_else(|| self.vram_gdn_meta.iter().enumerate().min_by_key(|(_, m)| m.2).map(|(i, _)| i));
+            if let Some(vs) = chosen {
+                self.vram_gdn_tick += 1;
+                self.vram_gdn_meta[vs] = (cache_ns, prefix_hash, self.vram_gdn_tick);
+            }
+            chosen
+        } else {
+            None
+        };
+
+        // Parallel Dual-GPU FP16-Packed Pinned Async D2H Download + Zero-Cost VRAM L1 GDN Snapshot!
+        let rt_ref = &self.rt;
+        let stages_ref = &self.stages;
+        let ring_slots = ((BATCH_PREFILL_CHUNK * 12288 * 4) / ssm_bytes).clamp(1, 12);
+        std::thread::scope(|sc| -> Result<()> {
+            let mut hdls = Vec::with_capacity(stages_ref.len());
+            for (si, slab) in stage_slabs.iter_mut().enumerate() {
+                let st = &stages_ref[si];
+                hdls.push(sc.spawn(move || -> Result<()> {
+                    let s_mut = slab.buf.as_mut_slice();
+                    let mut off = 0usize;
+                    for qi in 0..slab.n_qsa {
+                        rt_ref.download_bytes_nosync(st.gpu_slot, &mut s_mut[off..off + slab.active_kv_bytes], st.qsa_k_cache[qi][slot_id])?;
+                        off += slab.active_kv_bytes;
+                        rt_ref.download_bytes_nosync(st.gpu_slot, &mut s_mut[off..off + slab.active_kv_bytes], st.qsa_v_cache[qi][slot_id])?;
+                        off += slab.active_kv_bytes;
+                    }
+                    for gi in 0..slab.n_gdn {
+                        rt_ref.download_bytes_nosync(st.gpu_slot, &mut s_mut[off..off + slab.conv_bytes], st.gdn_conv_states[gi][slot_id] as *const c_void)?;
+                        if let Some(vs) = vslot_opt {
+                            rt_ref.memcpy_d2d(st.gpu_slot, st.vram_gdn_conv[vs][gi] as *mut c_void, st.gdn_conv_states[gi][slot_id] as *const c_void, slab.conv_bytes)?;
+                        }
+                        off += slab.conv_bytes;
+                        let dst_f16 = if let Some(vs) = vslot_opt {
+                            st.vram_gdn_ssm[vs][gi]
+                        } else {
+                            unsafe { (st.arena.d_q_full as *mut u8).add((gi % ring_slots) * slab.ssm_bytes) as *mut c_void }
+                        };
+                        rt_ref.pack_f32_to_f16_bulk(st.gpu_slot, st.gdn_ssm_states[gi][slot_id] as *const f32, dst_f16, ssm_elems)?;
+                        rt_ref.download_bytes_nosync(st.gpu_slot, &mut s_mut[off..off + slab.ssm_bytes], dst_f16 as *const c_void)?;
+                        off += slab.ssm_bytes;
+                    }
+                    rt_ref.sync_gpu(st.gpu_slot)
+                }));
+            }
+            for hdl in hdls {
+                hdl.join().unwrap()?;
+            }
+            Ok(())
+        })?;
 
         // Park MTP KV [0..tokens.len()-1) + anchor R_target[tokens.len()-1] for multi-turn MTP continuity!
         let (mtp_k_bytes, mtp_v_bytes, mtp_anchor_bytes) = if park_mtp && tokens.len() >= 2 {
@@ -1339,7 +1621,7 @@ impl PipelineBatchEngine {
                     let last_gpu = self.stages[self.stages.len() - 1].gpu_slot;
                     let src = unsafe { self.d_mtp_anchors.add(slot_id * hc_dim) };
                     self.rt.download_bytes(last_gpu, &mut anc, src as *const c_void)?;
-                    (Some(mk), Some(mv), Some(anc))
+                    (Some(Arc::new(mk)), Some(Arc::new(mv)), Some(Arc::new(anc)))
                 } else {
                     (None, None, None)
                 }
@@ -1361,55 +1643,97 @@ impl PipelineBatchEngine {
             prefix_tokens: tokens.to_vec(),
             last_used_tick: 0,
             approx_bytes,
-            qsa_k_bytes, qsa_v_bytes, gdn_conv_bytes, gdn_ssm_bytes,
+            stage_slabs,
             mtp_k_bytes, mtp_v_bytes, mtp_anchor_bytes,
         });
         Ok(())
     }
 
-    fn try_restore_parked(&mut self, slot_id: usize, prompt: &[u32], cache_ns: u64) -> Result<(usize, bool)> {
+    fn try_restore_parked(&mut self, slot_id: usize, prompt: &[u32], cache_ns: u64) -> Result<(usize, Option<(Arc<Vec<u8>>, Arc<Vec<u8>>, Arc<Vec<u8>>, usize)>)> {
         let Some(entry) = self.park_cache.find_longest_prefix(cache_ns, prompt) else {
-            return Ok((0, false));
+            return Ok((0, None));
         };
         let restored_len = entry.prefix_tokens.len();
-        for (si, st) in self.stages.iter().enumerate() {
-            for qi in 0..st.qsa_k_cache.len() {
-                self.rt.upload_bytes(st.gpu_slot, st.qsa_k_cache[qi][slot_id], &entry.qsa_k_bytes[si][qi], false)?;
-                self.rt.upload_bytes(st.gpu_slot, st.qsa_v_cache[qi][slot_id], &entry.qsa_v_bytes[si][qi], false)?;
-            }
-            for gi in 0..st.gdn_conv_states.len() {
-                self.rt.upload_bytes(st.gpu_slot, st.gdn_conv_states[gi][slot_id] as *mut c_void, &entry.gdn_conv_bytes[si][gi], false)?;
-                self.rt.upload_bytes(st.gpu_slot, st.gdn_ssm_states[gi][slot_id] as *mut c_void, &entry.gdn_ssm_bytes[si][gi], false)?;
+        let entry_hash = entry.prefix_hash;
+        // 1. Zero-PCIe QSA KV Skip: QSA KV is append-only! If slot_id already holds exact prefix [0..restored_len), skip H2D!
+        let skip_qsa_h2d = slot_id < self.slot_kv_state.len()
+            && self.slot_kv_state[slot_id].0 == cache_ns
+            && self.slot_kv_state[slot_id].1.len() >= restored_len
+            && self.slot_kv_state[slot_id].1[..restored_len] == entry.prefix_tokens[..];
+        if slot_id < self.slot_kv_state.len() {
+            if skip_qsa_h2d {
+                self.slot_kv_state[slot_id].1.truncate(restored_len);
+            } else {
+                self.slot_kv_state[slot_id] = (cache_ns, entry.prefix_tokens.clone());
             }
         }
-        let mut mtp_restored = false;
-        if let (Some(ref mk), Some(ref mv), Some(ref manc)) = (&entry.mtp_k_bytes, &entry.mtp_v_bytes, &entry.mtp_anchor_bytes) {
+        // 2. Zero-PCIe VRAM L1 GDN Hit: restore all 36 GDN states at 900 GB/s HBM2 (0.06ms!) instead of PCIe H2D!
+        let vslot_hit = self.vram_gdn_meta.iter().position(|&(ns, h, tk)| tk > 0 && ns == cache_ns && h == entry_hash);
+        if let Some(vs) = vslot_hit {
+            self.vram_gdn_tick += 1;
+            self.vram_gdn_meta[vs].2 = self.vram_gdn_tick;
+        }
+        // Parallel Dual-GPU FP16-Packed Pinned Async H2D / On-GPU L1 Restore!
+        let rt_ref = &self.rt;
+        let stages_ref = &self.stages;
+        let ssm_elems = self.cfg.ssm_time_step_rank * self.cfg.ssm_state_size * self.cfg.ssm_state_size;
+        let ring_slots = ((BATCH_PREFILL_CHUNK * 12288 * 4) / (ssm_elems * 2)).clamp(1, 12);
+        std::thread::scope(|sc| -> Result<()> {
+            let mut hdls = Vec::with_capacity(stages_ref.len());
+            for (si, st) in stages_ref.iter().enumerate() {
+                let slab = &entry.stage_slabs[si];
+                hdls.push(sc.spawn(move || -> Result<()> {
+                    let s_ref = slab.buf.as_slice();
+                    let mut off = 0usize;
+                    if skip_qsa_h2d {
+                        off += slab.n_qsa * slab.active_kv_bytes * 2;
+                    } else {
+                        for qi in 0..slab.n_qsa {
+                            rt_ref.upload_bytes_nosync(st.gpu_slot, st.qsa_k_cache[qi][slot_id], &s_ref[off..off + slab.active_kv_bytes])?;
+                            off += slab.active_kv_bytes;
+                            rt_ref.upload_bytes_nosync(st.gpu_slot, st.qsa_v_cache[qi][slot_id], &s_ref[off..off + slab.active_kv_bytes])?;
+                            off += slab.active_kv_bytes;
+                        }
+                    }
+                    if let Some(vs) = vslot_hit {
+                        for gi in 0..slab.n_gdn {
+                            rt_ref.memcpy_d2d(st.gpu_slot, st.gdn_conv_states[gi][slot_id] as *mut c_void, st.vram_gdn_conv[vs][gi] as *const c_void, slab.conv_bytes)?;
+                            rt_ref.unpack_f16_to_f32_bulk(st.gpu_slot, st.vram_gdn_ssm[vs][gi] as *const c_void, st.gdn_ssm_states[gi][slot_id], ssm_elems)?;
+                        }
+                    } else {
+                        for gi in 0..slab.n_gdn {
+                            rt_ref.upload_bytes_nosync(st.gpu_slot, st.gdn_conv_states[gi][slot_id] as *mut c_void, &s_ref[off..off + slab.conv_bytes])?;
+                            off += slab.conv_bytes;
+                            let tmp_f16 = unsafe { (st.arena.d_q_full as *mut u8).add((gi % ring_slots) * slab.ssm_bytes) as *mut c_void };
+                            rt_ref.upload_bytes_nosync(st.gpu_slot, tmp_f16, &s_ref[off..off + slab.ssm_bytes])?;
+                            rt_ref.unpack_f16_to_f32_bulk(st.gpu_slot, tmp_f16 as *const c_void, st.gdn_ssm_states[gi][slot_id], ssm_elems)?;
+                            off += slab.ssm_bytes;
+                        }
+                    }
+                    // No host sync needed: compute_streams[g] strictly orders subsequent Stage 0/1 kernels after H2D+unpack!
+                    Ok(())
+                }));
+            }
+            for hdl in hdls {
+                hdl.join().unwrap()?;
+            }
+            Ok(())
+        })?;
+        // Defer MTP KV upload + boundary row AFTER Token #1 is sent (0-copy Arc -> shaves ~10-15ms off TTFT!)
+        let pending_mtp = if let (Some(ref mk), Some(ref mv), Some(ref manc)) = (&entry.mtp_k_bytes, &entry.mtp_v_bytes, &entry.mtp_anchor_bytes) {
             if let Some(ref mtp) = self.mtp {
                 if slot_id < mtp.max_slots && prompt.len() <= mtp.max_ctx && !self.d_mtp_anchors.is_null() {
-                    mtp.import_slot_kv(&self.rt, slot_id, mk, mv)?;
-                    let hc_dim = self.cfg.hc_count * self.cfg.embedding_length;
-                    let last_gpu = self.stages[self.stages.len() - 1].gpu_slot;
-                    let dst = unsafe { self.d_mtp_anchors.add(slot_id * hc_dim) };
-                    self.rt.upload_bytes(last_gpu, dst as *mut c_void, manc, false)?;
-                    mtp_restored = true;
+                    Some((Arc::clone(mk), Arc::clone(mv), Arc::clone(manc), restored_len))
+                } else {
+                    None
                 }
+            } else {
+                None
             }
-        }
-        // Populate exact boundary MTP KV row `restored_len - 1` using (R_target[restored_len - 1], emb(prompt[restored_len]))!
-        if mtp_restored && restored_len >= 1 && restored_len < prompt.len() {
-            if let Some(ref mut mtp) = self.mtp {
-                let h = self.cfg.embedding_length;
-                let hc_dim = self.cfg.hc_count * h;
-                let mut emb_buf = vec![0.0f32; h];
-                Self::lookup_token_embd_static(
-                    &self.archive, &self.cfg, &self.token_embd_name,
-                    prompt[restored_len], &mut emb_buf,
-                )?;
-                let r_ptr = unsafe { self.d_mtp_anchors.add(slot_id * hc_dim) };
-                mtp.forward_rows_slot(&self.rt, &self.cfg, slot_id, r_ptr, &emb_buf, 1, restored_len - 1, false)?;
-            }
-        }
-        Ok((restored_len, mtp_restored))
+        } else {
+            None
+        };
+        Ok((restored_len, pending_mtp))
     }
 
     fn lookup_token_embd(&self, tok_id: u32, out: &mut [f32]) -> Result<()> {
@@ -1422,8 +1746,45 @@ impl PipelineBatchEngine {
         let h = cfg.embedding_length;
         let rb = info.dtype.row_bytes(h);
         let row = (tok_id as usize).min(cfg.vocab_size - 1);
+
+        // Zero-VRAM Host-RAM Hot Embedding Cache (first 16,384 tokens = 160 MiB out of 256 GB RAM -> O(1) memcpy!)
+        const HOT_VOCAB: usize = 16_384;
+        static HOT_EMBD_CACHE: std::sync::OnceLock<(usize, usize, Vec<f32>)> = std::sync::OnceLock::new();
+        let hot_n = cfg.vocab_size.min(HOT_VOCAB);
+        let raw_ptr = raw.as_ptr() as usize;
+        let cache = HOT_EMBD_CACHE.get_or_init(|| {
+            let mut tbl = vec![0.0f32; hot_n * h];
+            let n_th = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).min(16);
+            let chunk_rows = (hot_n + n_th - 1) / n_th;
+            std::thread::scope(|sc| {
+                for (ti, dst_chunk) in tbl.chunks_mut(chunk_rows * h).enumerate() {
+                    let r0 = ti * chunk_rows;
+                    let nr = dst_chunk.len() / h;
+                    sc.spawn(move || {
+                        for dr in 0..nr {
+                            let src = &raw[(r0 + dr) * rb..(r0 + dr + 1) * rb];
+                            Self::dequant_embd_row(info.dtype, src, &mut dst_chunk[dr * h..(dr + 1) * h]);
+                        }
+                    });
+                }
+            });
+            (raw_ptr, h, tbl)
+        });
+        if row < hot_n && cache.0 == raw_ptr && cache.1 == h {
+            out[..h].copy_from_slice(&cache.2[row * h..(row + 1) * h]);
+            return Ok(());
+        }
+
         let src = &raw[row * rb..(row + 1) * rb];
-        match info.dtype {
+        if !Self::dequant_embd_row(info.dtype, src, out) {
+            return Err(QdError::Format(format!("Unsupported embd dtype {:?}", info.dtype)));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn dequant_embd_row(dtype: TensorDType, src: &[u8], out: &mut [f32]) -> bool {
+        match dtype {
             TensorDType::Q8_0 => {
                 for (b, blk) in src.chunks_exact(34).enumerate() {
                     let d = qd_io::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
@@ -1500,12 +1861,104 @@ impl PipelineBatchEngine {
                     out[i] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
                 }
             }
-            _ => return Err(QdError::Format(format!("Unsupported embd dtype {:?}", info.dtype))),
+            _ => return false,
         }
-        Ok(())
+        true
     }
 
-    /// Run `gr_read` on a specific stage GPU (`s_idx`) with optional fused previous-sublayer inject!
+    /// Run `gr_read` on a specific stage GPU (`s_idx`) with optional fused previous-sublayer inject,
+    /// deterministic fused `hc_inject` partials (eliminates 96 `qd_gemm_f32_n4_single_kernel` launches!),
+    /// and optional fused `Q8_1` output quantization (eliminates 97 `qd_iq_quantize_q8_1_kernel` launches!).
+    /// Returns `(wrote_q8_hidden, wrote_inj_part)`.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_gr_read_ex(
+        rt: &CudaRuntime,
+        cfg: &Qwen4ExpConfig,
+        st: &PipelineStage,
+        prev_sub_out: Option<*const f32>,
+        prev_inj_slot: usize, // 0 or 1 (ping-pong inside a.d_gr_inj[2 * m_max * 16])
+        prev_inj_is_part: bool,
+        w_norm: &StageTensor,
+        w_down: &StageTensor,
+        w_up: &StageTensor,
+        w_inject: Option<&StageTensor>,
+        next_inj_slot: usize, // 0 or 1 (MUST differ from prev_inj_slot when both prev_sub_out and w_inject are Some!)
+        m: usize,
+        want_q8_hidden: bool,
+    ) -> Result<(bool, bool)> {
+        let g = st.gpu_slot;
+        let a = &st.arena;
+        let h = cfg.embedding_length;
+        let hc = cfg.hc_count;
+        let hc_dim = hc * h;
+        let lr = cfg.hc_low_rank;
+        let m_max = BATCH_PREFILL_CHUNK;
+        let prev_inj_base = unsafe { a.d_gr_inj.add(prev_inj_slot * m_max * 16) };
+        let next_inj_base = unsafe { a.d_gr_inj.add(next_inj_slot * m_max * 16) };
+
+        if m >= 16 {
+            let w_inj_ptr = w_inject.map(|wi| wi.ptr as *const f32).unwrap_or(std::ptr::null());
+            let inj_out = if w_inject.is_some() { next_inj_base } else { std::ptr::null_mut() };
+            if let Some(sub_ptr) = prev_sub_out {
+                rt.gr_inject_and_next_norm(g, a.d_h4, sub_ptr, prev_inj_base, w_norm.ptr as *const f32, w_inj_ptr, a.d_xn, inj_out, m, hc, h, cfg.rms_norm_eps, true)?;
+            } else {
+                rt.gr_norm_inject(g, a.d_h4, w_norm.ptr as *const f32, w_inj_ptr, a.d_xn, inj_out, m, hc, h, cfg.rms_norm_eps, true)?;
+            }
+            rt.linear_forward_ex(g, w_down.ptr, w_down.dtype, a.d_xn, a.d_gr_lo, m, lr, hc_dim, 1.0, false, true)?;
+            rt.silu_scale_inplace(g, a.d_gr_lo, 1.0 / (hc as f32), m * lr)?;
+            rt.linear_forward(g, w_up.ptr, w_up.dtype, a.d_gr_lo, a.d_gr_up, m, hc_dim, lr, false)?;
+            rt.gr_gated_mean(g, a.d_xn, a.d_gr_up, a.d_hidden, m, hc, h)?;
+            return Ok((false, false));
+        }
+
+        // Single-pass M <= 12 Fused GR Path (Fused hc_inject partials + Fused Q8_1 hidden_out!)
+        let can_fuse_inj = m <= 12 && hc == 4 && h == 2560 && w_inject.map(|wi| wi.dtype == TensorDType::F32).unwrap_or(false);
+        let can_fuse_q8_out = want_q8_hidden && m <= 12 && w_up.dtype == TensorDType::Q8_0Soa && lr == 320 && (h & 31) == 0;
+        let write_q8 = w_down.dtype == TensorDType::Q8_0Soa;
+        let mut m0 = 0usize;
+        while m0 < m {
+            let rem = m - m0;
+            let ch = if rem <= 12 { rem } else if rem <= 24 { (rem + 1) / 2 } else { 12 };
+            let h4_c   = unsafe { a.d_h4.add(m0 * hc_dim) };
+            let sub_c  = match prev_sub_out { Some(p) => unsafe { p.add(m0 * h) }, None => std::ptr::null() };
+            let pinj_c = if prev_sub_out.is_some() {
+                unsafe { prev_inj_base.add(m0 * if prev_inj_is_part { 16 } else { hc }) as *const f32 }
+            } else {
+                std::ptr::null()
+            };
+            let xn_c   = unsafe { a.d_xn.add(m0 * hc_dim) };
+            let lo_c   = unsafe { a.d_gr_lo.add(m0 * lr) };
+            let inj_c  = unsafe { next_inj_base.add(m0 * if can_fuse_inj { 16 } else { hc }) };
+            let hid_c  = unsafe { a.d_hidden.add(m0 * h) };
+            let up_c   = unsafe { a.d_gr_up.add(m0 * hc_dim) };
+            if can_fuse_inj || prev_inj_is_part {
+                let wi_ptr = if can_fuse_inj { w_inject.unwrap().ptr as *const f32 } else { std::ptr::null() };
+                let inj_part_out = if can_fuse_inj { inj_c } else { std::ptr::null_mut() };
+                rt.gr_inject_norm_q8_inj_mt(
+                    g, h4_c, sub_c, pinj_c, w_norm.ptr as *const f32, wi_ptr,
+                    xn_c, inj_part_out, ch, hc, h, cfg.rms_norm_eps, write_q8, prev_inj_is_part,
+                )?;
+            } else {
+                rt.gr_inject_norm_q8_mt(g, h4_c, sub_c, pinj_c, w_norm.ptr as *const f32, xn_c, ch, hc, h, cfg.rms_norm_eps, write_q8)?;
+            }
+            rt.linear_forward_ex(g, w_down.ptr, w_down.dtype, xn_c, lo_c, ch, lr, hc_dim, 1.0, false, write_q8)?;
+            if !can_fuse_inj {
+                if let Some(wi) = w_inject {
+                    rt.linear_forward(g, wi.ptr, wi.dtype, xn_c, inj_c, ch, hc, hc_dim, false)?;
+                }
+            }
+            if w_up.dtype == TensorDType::Q8_0Soa {
+                rt.gr_up_gated_mean_mt_q8_soa_ex(g, w_up.ptr, lo_c, xn_c, hid_c, ch, hc, h, lr, can_fuse_q8_out && m0 == 0 && ch == m)?;
+            } else {
+                rt.silu_scale_inplace(g, lo_c, 1.0 / (hc as f32), ch * lr)?;
+                rt.linear_forward(g, w_up.ptr, w_up.dtype, lo_c, up_c, ch, hc_dim, lr, false)?;
+                rt.gr_gated_mean(g, xn_c, up_c, hid_c, ch, hc, h)?;
+            }
+            m0 += ch;
+        }
+        Ok((can_fuse_q8_out, can_fuse_inj))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn stage_gr_read(
         rt: &CudaRuntime,
@@ -1518,55 +1971,7 @@ impl PipelineBatchEngine {
         w_inject: Option<&StageTensor>,
         m: usize,
     ) -> Result<()> {
-        let g = st.gpu_slot;
-        let a = &st.arena;
-        let h = cfg.embedding_length;
-        let hc = cfg.hc_count;
-        let hc_dim = hc * h;
-        let lr = cfg.hc_low_rank;
-
-        if m >= 24 {
-            let w_inj_ptr = w_inject.map(|wi| wi.ptr as *const f32).unwrap_or(std::ptr::null());
-            let inj_out = if w_inject.is_some() { a.d_gr_inj } else { std::ptr::null_mut() };
-            if let Some(sub_ptr) = prev_sub_out {
-                rt.gr_inject_and_next_norm(g, a.d_h4, sub_ptr, a.d_gr_inj, w_norm.ptr as *const f32, w_inj_ptr, a.d_xn, inj_out, m, hc, h, cfg.rms_norm_eps, true)?;
-            } else {
-                rt.gr_norm_inject(g, a.d_h4, w_norm.ptr as *const f32, w_inj_ptr, a.d_xn, inj_out, m, hc, h, cfg.rms_norm_eps, true)?;
-            }
-            rt.linear_forward_ex(g, w_down.ptr, w_down.dtype, a.d_xn, a.d_gr_lo, m, lr, hc_dim, 1.0, false, true)?;
-            rt.silu_scale_inplace(g, a.d_gr_lo, 1.0 / (hc as f32), m * lr)?;
-            rt.linear_forward(g, w_up.ptr, w_up.dtype, a.d_gr_lo, a.d_gr_up, m, hc_dim, lr, false)?;
-            rt.gr_gated_mean(g, a.d_xn, a.d_gr_up, a.d_hidden, m, hc, h)?;
-        } else {
-            // v10.0 Zero-Dequant Direct Q8_0_SOA __dp4a Hyper-Connection GR (m = 1..23, single-pass up to 8 -> 0 FP16 dequant!)
-            let write_q8 = w_down.dtype == TensorDType::Q8_0Soa;
-            let mut m0 = 0usize;
-            while m0 < m {
-                let rem = m - m0;
-                let ch = if rem <= 8 { rem } else if rem <= 16 { (rem + 1) / 2 } else { 8 };
-                let h4_c   = unsafe { a.d_h4.add(m0 * hc_dim) };
-                let sub_c  = match prev_sub_out { Some(p) => unsafe { p.add(m0 * h) }, None => std::ptr::null() };
-                let pinj_c = if prev_sub_out.is_some() { unsafe { a.d_gr_inj.add(m0 * hc) as *const f32 } } else { std::ptr::null() };
-                let xn_c   = unsafe { a.d_xn.add(m0 * hc_dim) };
-                let lo_c   = unsafe { a.d_gr_lo.add(m0 * lr) };
-                let inj_c  = unsafe { a.d_gr_inj.add(m0 * hc) };
-                let hid_c  = unsafe { a.d_hidden.add(m0 * h) };
-                let up_c   = unsafe { a.d_gr_up.add(m0 * hc_dim) };
-                rt.gr_inject_norm_q8_mt(g, h4_c, sub_c, pinj_c, w_norm.ptr as *const f32, xn_c, ch, hc, h, cfg.rms_norm_eps, write_q8)?;
-                rt.linear_forward_ex(g, w_down.ptr, w_down.dtype, xn_c, lo_c, ch, lr, hc_dim, 1.0, false, write_q8)?;
-                if let Some(wi) = w_inject {
-                    rt.linear_forward(g, wi.ptr, wi.dtype, xn_c, inj_c, ch, hc, hc_dim, false)?;
-                }
-                if w_up.dtype == TensorDType::Q8_0Soa {
-                    rt.gr_up_gated_mean_mt_q8_soa(g, w_up.ptr, lo_c, xn_c, hid_c, ch, hc, h, lr)?;
-                } else {
-                    rt.silu_scale_inplace(g, lo_c, 1.0 / (hc as f32), ch * lr)?;
-                    rt.linear_forward(g, w_up.ptr, w_up.dtype, lo_c, up_c, ch, hc_dim, lr, false)?;
-                    rt.gr_gated_mean(g, xn_c, up_c, hid_c, ch, hc, h)?;
-                }
-                m0 += ch;
-            }
-        }
+        let _ = Self::stage_gr_read_ex(rt, cfg, st, prev_sub_out, 0, false, w_norm, w_down, w_up, w_inject, 0, m, false)?;
         Ok(())
     }
 
@@ -1580,7 +1985,8 @@ impl PipelineBatchEngine {
         spec_s: usize,
         split_k: usize,
         has_logits: bool,
-        graph_mode: u8, // 0=full_logits, 1=greedy_argmax, 2=gpu_gumbel_sample
+        graph_mode: u8,     // 0=full_logits, 1=greedy_argmax, 2=gpu_gumbel_sample, 3=prefill_last_logits, 4=prefill_last_argmax
+        snap_pool_mode: u8, // 0=per-slot (K<=4), 1=C2 group pool (K<=8), 2=C1 full pool (K<=11), 3=no_snap (short prefill)
     ) -> Result<()> {
         let m = b * spec_s;
         let g = st.gpu_slot;
@@ -1591,13 +1997,22 @@ impl PipelineBatchEngine {
         let n_layers = st.layers.len();
         let d_pos_ptr = unsafe { std::ptr::addr_of!((*a.d_step_meta).pos_flat[0]) };
         let mut pending_ffn_inject = false;
+        let mut ffn_inj_is_part = false;
+        let is_q8_consumer = |dt: TensorDType| matches!(
+            dt,
+            TensorDType::Q6KSoa | TensorDType::Q6K | TensorDType::IQ4XS | TensorDType::IQ4NL
+            | TensorDType::Q4K | TensorDType::Q5K | TensorDType::Q8_0Soa | TensorDType::Q4_0Soa
+        );
 
         for li in 0..n_layers {
             let prev_sub = if pending_ffn_inject { Some(a.d_accum as *const f32) } else { None };
             pending_ffn_inject = false;
 
             let lw = &st.layers[li];
-            Self::stage_gr_read(rt, cfg, st, prev_sub, &lw.hc_attn_norm, &lw.hc_attn_down, &lw.hc_attn_up, Some(&lw.hc_attn_inject), m)?;
+            let (q8_attn, attn_inj_part) = Self::stage_gr_read_ex(
+                rt, cfg, st, prev_sub, 1, ffn_inj_is_part,
+                &lw.hc_attn_norm, &lw.hc_attn_down, &lw.hc_attn_up, Some(&lw.hc_attn_inject), 0, m, true,
+            )?;
 
             if lw.is_qsa {
                 let qi = lw.local_qsa_idx;
@@ -1606,21 +2021,25 @@ impl PipelineBatchEngine {
                 let vp = lw.v_proj.as_ref().unwrap();
                 let op = lw.o_proj.as_ref().unwrap();
 
-                rt.linear_forward(g, qp.ptr, qp.dtype, a.d_hidden, a.d_q_full, m, cfg.head_count * 2 * cfg.key_length, h, false)?;
-                rt.qsa_split_q_gate(g, a.d_q_full, a.d_q_cur, a.d_q_gate, m, cfg.head_count, cfg.key_length)?;
-                rt.linear_forward_ex(g, kp.ptr, kp.dtype, a.d_hidden, a.d_k, m, cfg.head_count_kv * cfg.key_length, h, 1.0, false, can_reuse_x(qp.dtype, kp.dtype, m))?;
-                rt.linear_forward_ex(g, vp.ptr, vp.dtype, a.d_hidden, a.d_v, m, cfg.head_count_kv * cfg.value_length, h, 1.0, false, can_reuse_x(kp.dtype, vp.dtype, m))?;
+                rt.linear_forward_ex(g, qp.ptr, qp.dtype, a.d_hidden, a.d_q_full, m, cfg.head_count * 2 * cfg.key_length, h, 1.0, false, q8_attn && is_q8_consumer(qp.dtype))?;
+                rt.linear_forward_ex(g, kp.ptr, kp.dtype, a.d_hidden, a.d_k, m, cfg.head_count_kv * cfg.key_length, h, 1.0, false, can_reuse_x_graph(qp.dtype, kp.dtype))?;
+                rt.linear_forward_ex(g, vp.ptr, vp.dtype, a.d_hidden, a.d_v, m, cfg.head_count_kv * cfg.value_length, h, 1.0, false, can_reuse_x_graph(kp.dtype, vp.dtype))?;
 
-                rt.qk_norm_rope(
-                    g, a.d_q_cur, a.d_k,
+                rt.qsa_split_norm_rope(
+                    g, a.d_q_full, a.d_q_cur, a.d_q_gate, a.d_k,
                     lw.q_norm.as_ref().unwrap().ptr as *const f32,
                     lw.k_norm.as_ref().unwrap().ptr as *const f32,
                     d_pos_ptr, m, cfg.head_count, cfg.head_count_kv, cfg.key_length, cfg.rope_dim, cfg.rope_freq_base, cfg.rms_norm_eps,
                 )?;
                 rt.q8_kv_append_batch_graph(g, a.d_k, a.d_v, st.d_qsa_k_tables[qi], st.d_qsa_v_tables[qi], a.d_step_meta, b, spec_s, cfg.head_count_kv, cfg.key_length)?;
                 rt.qsa_batch_attn_graph(g, a.d_q_cur, st.d_qsa_k_tables[qi], st.d_qsa_v_tables[qi], a.d_step_meta, a.d_attn_out, b, spec_s, cfg.head_count, cfg.head_count_kv, cfg.key_length, split_k)?;
-                rt.qsa_apply_sigmoid_gate(g, a.d_attn_out, a.d_q_gate, m * cfg.head_count * cfg.value_length)?;
-                rt.linear_forward(g, op.ptr, op.dtype, a.d_attn_out, a.d_sub_out, m, h, cfg.head_count * cfg.value_length, false)?;
+                let op_q8 = is_q8_consumer(op.dtype) && ((m * cfg.head_count * cfg.value_length) & 31) == 0;
+                if op_q8 {
+                    rt.qsa_apply_sigmoid_gate_q8(g, a.d_attn_out, a.d_q_gate, m * cfg.head_count * cfg.value_length)?;
+                } else {
+                    rt.qsa_apply_sigmoid_gate(g, a.d_attn_out, a.d_q_gate, m * cfg.head_count * cfg.value_length)?;
+                }
+                rt.linear_forward_ex(g, op.ptr, op.dtype, a.d_attn_out, a.d_sub_out, m, h, cfg.head_count * cfg.value_length, 1.0, false, op_q8)?;
             } else {
                 let gi = lw.local_gdn_idx;
                 let qkv_w = lw.q_proj.as_ref().unwrap();
@@ -1629,24 +2048,39 @@ impl PipelineBatchEngine {
                 let alpha_w = lw.ssm_alpha.as_ref().unwrap();
                 let beta_w = lw.ssm_beta.as_ref().unwrap();
 
-                rt.linear_forward(g, qkv_w.ptr, qkv_w.dtype, a.d_hidden, a.d_q_full, m, 10240, h, false)?;
-                rt.linear_forward_ex(g, gate_w.ptr, gate_w.dtype, a.d_hidden, a.d_q_gate, m, 6144, h, 1.0, false, can_reuse_x(qkv_w.dtype, gate_w.dtype, m))?;
-                rt.linear_forward_ex(g, alpha_w.ptr, alpha_w.dtype, a.d_hidden, a.d_k, m, cfg.ssm_time_step_rank, h, 1.0, false, can_reuse_x(gate_w.dtype, alpha_w.dtype, m))?;
-                rt.linear_forward_ex(g, beta_w.ptr, beta_w.dtype, a.d_hidden, a.d_v, m, cfg.ssm_time_step_rank, h, 1.0, false, can_reuse_x(alpha_w.dtype, beta_w.dtype, m))?;
+                rt.linear_forward_ex(g, qkv_w.ptr, qkv_w.dtype, a.d_hidden, a.d_q_full, m, 10240, h, 1.0, false, q8_attn && is_q8_consumer(qkv_w.dtype))?;
+                rt.linear_forward_ex(g, gate_w.ptr, gate_w.dtype, a.d_hidden, a.d_q_gate, m, 6144, h, 1.0, false, can_reuse_x_graph(qkv_w.dtype, gate_w.dtype))?;
+                rt.linear_forward_ex(g, alpha_w.ptr, alpha_w.dtype, a.d_hidden, a.d_k, m, cfg.ssm_time_step_rank, h, 1.0, false, can_reuse_x_graph(gate_w.dtype, alpha_w.dtype))?;
+                rt.linear_forward_ex(g, beta_w.ptr, beta_w.dtype, a.d_hidden, a.d_v, m, cfg.ssm_time_step_rank, h, 1.0, false, can_reuse_x_graph(alpha_w.dtype, beta_w.dtype))?;
 
-                let conv_snap_tbl = if spec_s > 1 && gi < st.d_gdn_conv_snap_tables.len() {
-                    st.d_gdn_conv_snap_tables[gi] as *const *mut c_void
+                let (conv_snap_tbl, ssm_snap_tbl, snap_stride) = if spec_s > 1 && snap_pool_mode != 3 {
+                    if snap_pool_mode == 2 && gi < st.d_gdn_c1_conv_snap_tables.len() {
+                        (
+                            st.d_gdn_c1_conv_snap_tables[gi] as *const *mut c_void,
+                            st.d_gdn_c1_ssm_snap_tables[gi] as *const *mut c_void,
+                            st.c1_gdn_snaps,
+                        )
+                    } else if snap_pool_mode == 1 && gi < st.d_gdn_c2_conv_snap_tables.len() {
+                        (
+                            st.d_gdn_c2_conv_snap_tables[gi] as *const *mut c_void,
+                            st.d_gdn_c2_ssm_snap_tables[gi] as *const *mut c_void,
+                            st.c2_gdn_snaps,
+                        )
+                    } else if gi < st.d_gdn_conv_snap_tables.len() {
+                        (
+                            st.d_gdn_conv_snap_tables[gi] as *const *mut c_void,
+                            st.d_gdn_ssm_snap_tables[gi] as *const *mut c_void,
+                            st.max_gdn_snaps,
+                        )
+                    } else {
+                        (std::ptr::null(), std::ptr::null(), 0)
+                    }
                 } else {
-                    std::ptr::null()
-                };
-                let ssm_snap_tbl = if spec_s > 1 && gi < st.d_gdn_ssm_snap_tables.len() {
-                    st.d_gdn_ssm_snap_tables[gi] as *const *mut c_void
-                } else {
-                    std::ptr::null()
+                    (std::ptr::null(), std::ptr::null(), 0)
                 };
                 rt.gdn_conv1d_silu_batch_graph(
                     g, a.d_q_full, lw.ssm_conv1d.as_ref().unwrap().ptr as *const f32,
-                    st.d_gdn_conv_tables[gi], conv_snap_tbl, st.max_gdn_snaps,
+                    st.d_gdn_conv_tables[gi], conv_snap_tbl, snap_stride,
                     a.d_step_meta, a.d_conv_out, b, spec_s, 10240,
                 )?;
                 rt.gdn_recurrent_step_batch_graph(
@@ -1654,31 +2088,36 @@ impl PipelineBatchEngine {
                     lw.ssm_a.as_ref().unwrap().ptr as *const f32,
                     lw.ssm_dt_bias.as_ref().unwrap().ptr as *const f32,
                     lw.ssm_norm.as_ref().unwrap().ptr as *const f32,
-                    st.d_gdn_ssm_tables[gi], ssm_snap_tbl, st.max_gdn_snaps,
+                    st.d_gdn_ssm_tables[gi], ssm_snap_tbl, snap_stride,
                     a.d_step_meta, a.d_attn_out, b, spec_s,
                     cfg.ssm_time_step_rank, cfg.ssm_state_size, cfg.ssm_group_count, cfg.rms_norm_eps,
                 )?;
-                rt.linear_forward(g, out_w.ptr, out_w.dtype, a.d_attn_out, a.d_sub_out, m, h, 6144, false)?;
+                let out_q8 = is_q8_consumer(out_w.dtype) && cfg.ssm_state_size == 128;
+                rt.linear_forward_ex(g, out_w.ptr, out_w.dtype, a.d_attn_out, a.d_sub_out, m, h, 6144, 1.0, false, out_q8)?;
             }
 
-            Self::stage_gr_read(rt, cfg, st, Some(a.d_sub_out), &lw.hc_ffn_norm, &lw.hc_ffn_down, &lw.hc_ffn_up, Some(&lw.hc_ffn_inject), m)?;
+            let (q8_ffn, ffn_inj_part) = Self::stage_gr_read_ex(
+                rt, cfg, st, Some(a.d_sub_out), 0, attn_inj_part,
+                &lw.hc_ffn_norm, &lw.hc_ffn_down, &lw.hc_ffn_up, Some(&lw.hc_ffn_inject), 1, m, true,
+            )?;
+            ffn_inj_is_part = ffn_inj_part;
 
             let moe = &lw.moe;
             if m == 1 && moe.shexp_gate.dtype == TensorDType::Q8_0Soa && moe.shexp_up.dtype == TensorDType::Q8_0Soa {
                 rt.shexp_m1_gate_up_silu_q8_soa(g, moe.shexp_gate.ptr, moe.shexp_up.ptr, a.d_hidden, a.d_act, h, cfg.shared_ffn_len)?;
                 rt.linear_forward(g, moe.gate_inp.ptr, moe.gate_inp.dtype, a.d_hidden, a.d_router, 1, cfg.expert_count, h, false)?;
-            } else if m <= 8 && moe.shexp_gate.dtype == TensorDType::IQ4XS && moe.shexp_up.dtype == TensorDType::IQ4XS && h % 256 == 0 {
+            } else if m <= 12 && moe.shexp_gate.dtype == TensorDType::IQ4XS && moe.shexp_up.dtype == TensorDType::IQ4XS && h % 256 == 0 {
                 rt.shexp_mt_gate_up_silu_iq4_xs(g, moe.shexp_gate.ptr, moe.shexp_up.ptr, a.d_hidden, a.d_act, m, h, cfg.shared_ffn_len)?;
                 let reuse_q8 = moe.gate_inp.dtype == TensorDType::Q8_0Soa;
                 rt.linear_forward_ex(g, moe.gate_inp.ptr, moe.gate_inp.dtype, a.d_hidden, a.d_router, m, cfg.expert_count, h, 1.0, false, reuse_q8)?;
-            } else if m <= 8 && moe.shexp_gate.dtype == TensorDType::IQ4XS && moe.shexp_up.dtype == TensorDType::Q4K && h % 256 == 0 {
+            } else if m <= 12 && moe.shexp_gate.dtype == TensorDType::IQ4XS && moe.shexp_up.dtype == TensorDType::Q4K && h % 256 == 0 {
                 rt.shexp_mt_gate_up_silu_iq4xs_q4k(g, moe.shexp_gate.ptr, moe.shexp_up.ptr, a.d_hidden, a.d_act, m, h, cfg.shared_ffn_len)?;
                 let reuse_q8 = moe.gate_inp.dtype == TensorDType::Q8_0Soa;
                 rt.linear_forward_ex(g, moe.gate_inp.ptr, moe.gate_inp.dtype, a.d_hidden, a.d_router, m, cfg.expert_count, h, 1.0, false, reuse_q8)?;
             } else {
-                rt.linear_forward(g, moe.shexp_gate.ptr, moe.shexp_gate.dtype, a.d_hidden, a.d_gate, m, cfg.shared_ffn_len, h, false)?;
-                rt.linear_forward_ex(g, moe.shexp_up.ptr, moe.shexp_up.dtype, a.d_hidden, a.d_up, m, cfg.shared_ffn_len, h, 1.0, false, can_reuse_x(moe.shexp_gate.dtype, moe.shexp_up.dtype, m))?;
-                rt.linear_forward_ex(g, moe.gate_inp.ptr, moe.gate_inp.dtype, a.d_hidden, a.d_router, m, cfg.expert_count, h, 1.0, false, can_reuse_x(moe.shexp_up.dtype, moe.gate_inp.dtype, m))?;
+                rt.linear_forward_ex(g, moe.shexp_gate.ptr, moe.shexp_gate.dtype, a.d_hidden, a.d_gate, m, cfg.shared_ffn_len, h, 1.0, false, q8_ffn && is_q8_consumer(moe.shexp_gate.dtype))?;
+                rt.linear_forward_ex(g, moe.shexp_up.ptr, moe.shexp_up.dtype, a.d_hidden, a.d_up, m, cfg.shared_ffn_len, h, 1.0, false, can_reuse_x_graph(moe.shexp_gate.dtype, moe.shexp_up.dtype))?;
+                rt.linear_forward_ex(g, moe.gate_inp.ptr, moe.gate_inp.dtype, a.d_hidden, a.d_router, m, cfg.expert_count, h, 1.0, false, can_reuse_x_graph(moe.shexp_up.dtype, moe.gate_inp.dtype))?;
                 rt.silu_mul(g, a.d_gate, a.d_up, a.d_act, m * cfg.shared_ffn_len)?;
             }
             rt.linear_forward(g, moe.shexp_down.ptr, moe.shexp_down.dtype, a.d_act, a.d_accum, m, h, cfg.shared_ffn_len, false)?;
@@ -1697,7 +2136,12 @@ impl PipelineBatchEngine {
             if li + 1 < n_layers {
                 pending_ffn_inject = true;
             } else {
-                rt.gr_inject_add(g, a.d_h4, a.d_accum, a.d_gr_inj, m, hc, h)?;
+                let ffn_inj_ptr = unsafe { a.d_gr_inj.add(BATCH_PREFILL_CHUNK * 16) };
+                if ffn_inj_is_part {
+                    rt.gr_inject_add_part(g, a.d_h4, a.d_accum, ffn_inj_ptr, m, hc, h)?;
+                } else {
+                    rt.gr_inject_add(g, a.d_h4, a.d_accum, ffn_inj_ptr, m, hc, h)?;
+                }
             }
         }
 
@@ -1708,23 +2152,311 @@ impl PipelineBatchEngine {
                 st.output_hc_down.as_ref(),
                 st.output_hc_up.as_ref(),
             ) {
-                Self::stage_gr_read(rt, cfg, st, None, out_norm, out_down, out_up, None, m)?;
-                if graph_mode == 1 && !st.cert_head_q4.is_null() && m <= 20 && out_w.dtype == TensorDType::Q6KSoa && h == 2560 {
-                    rt.cert_lmhead_argmax_q4_q6k_soa(
-                        g, st.cert_head_q4 as *const c_void, st.cert_head_rnorm as *const f32,
-                        out_w.ptr, a.d_hidden, m, cfg.vocab_size, h,
+                if graph_mode == 3 || graph_mode == 4 {
+                    // Short-Prefill Last-Token-Only Output GR + LM Head (M=1 on row m-1, preserves a.d_h4 for MTP!)
+                    let h4_last = unsafe { a.d_h4.add((m - 1) * hc * h) };
+                    let write_q8 = out_down.dtype == TensorDType::Q8_0Soa;
+                    rt.gr_inject_norm_q8_m1(
+                        g, h4_last, std::ptr::null(), std::ptr::null(),
+                        out_norm.ptr as *const f32, a.d_xn, hc, h, cfg.rms_norm_eps, write_q8,
                     )?;
+                    rt.linear_forward_ex(g, out_down.ptr, out_down.dtype, a.d_xn, a.d_gr_lo, 1, cfg.hc_low_rank, hc * h, 1.0, false, write_q8)?;
+                    let mut out_q8 = false;
+                    if out_up.dtype == TensorDType::Q8_0Soa {
+                        out_q8 = cfg.hc_low_rank == 320 && (h & 31) == 0 && is_q8_consumer(out_w.dtype);
+                        rt.gr_up_gated_mean_mt_q8_soa_ex(g, out_up.ptr, a.d_gr_lo, a.d_xn, a.d_hidden, 1, hc, h, cfg.hc_low_rank, out_q8)?;
+                    } else {
+                        rt.silu_scale_inplace(g, a.d_gr_lo, 1.0 / (hc as f32), cfg.hc_low_rank)?;
+                        rt.linear_forward(g, out_up.ptr, out_up.dtype, a.d_gr_lo, a.d_gr_up, 1, hc * h, cfg.hc_low_rank, false)?;
+                        rt.gr_gated_mean(g, a.d_xn, a.d_gr_up, a.d_hidden, 1, hc, h)?;
+                    }
+                    if graph_mode == 4 && !st.cert_head_q4.is_null() && out_w.dtype == TensorDType::Q6KSoa && h == 2560 {
+                        rt.cert_lmhead_argmax_q4_q6k_soa(
+                            g, st.cert_head_q4 as *const c_void, st.cert_head_rnorm as *const f32,
+                            out_w.ptr, a.d_hidden, 1, cfg.vocab_size, h,
+                        )?;
+                    } else {
+                        rt.linear_forward_ex(g, out_w.ptr, out_w.dtype, a.d_hidden, a.d_logits, 1, cfg.vocab_size, h, 1.0, false, out_q8)?;
+                        if graph_mode == 4 {
+                            rt.argmax_batch_launch(g, a.d_logits, 1, cfg.vocab_size)?;
+                        }
+                    }
                 } else {
-                    rt.linear_forward(g, out_w.ptr, out_w.dtype, a.d_hidden, a.d_logits, m, cfg.vocab_size, h, false)?;
-                    if graph_mode == 1 {
-                        rt.argmax_batch_launch(g, a.d_logits, m, cfg.vocab_size)?;
-                    } else if graph_mode == 2 {
-                        rt.sample_batch_gumbel_launch(g, a.d_logits, a.d_sample_meta, m, cfg.vocab_size)?;
+                    let (out_q8, _) = Self::stage_gr_read_ex(rt, cfg, st, None, 0, false, out_norm, out_down, out_up, None, 0, m, is_q8_consumer(out_w.dtype))?;
+                    if graph_mode == 1 && !st.cert_head_q4.is_null() && m <= 20 && out_w.dtype == TensorDType::Q6KSoa && h == 2560 {
+                        rt.cert_lmhead_argmax_q4_q6k_soa(
+                            g, st.cert_head_q4 as *const c_void, st.cert_head_rnorm as *const f32,
+                            out_w.ptr, a.d_hidden, m, cfg.vocab_size, h,
+                        )?;
+                    } else {
+                        rt.linear_forward_ex(g, out_w.ptr, out_w.dtype, a.d_hidden, a.d_logits, m, cfg.vocab_size, h, 1.0, false, out_q8)?;
+                        if graph_mode == 1 {
+                            rt.argmax_batch_launch(g, a.d_logits, m, cfg.vocab_size)?;
+                        } else if graph_mode == 2 {
+                            rt.sample_batch_gumbel_launch(g, a.d_logits, a.d_sample_meta, m, cfg.vocab_size)?;
+                        }
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Capture-ready Full-Stage TreeWY C1 Decode Body (ALL layers in `st` + Final Stage Output GR/LM Head/Sampler!)
+    #[allow(clippy::too_many_arguments)]
+    fn launch_stage_decode_tree_graph_body(
+        rt: &CudaRuntime,
+        cfg: &Qwen4ExpConfig,
+        st: &PipelineStage,
+        slot_id: usize,
+        m: usize,
+        split_k: usize,
+        has_logits: bool,
+        graph_mode: u8,
+    ) -> Result<()> {
+        let g = st.gpu_slot;
+        let a = &st.arena;
+        let h = cfg.embedding_length;
+        let hc = cfg.hc_count;
+        let k_used = cfg.expert_used_count;
+        let n_layers = st.layers.len();
+        let d_rope_ptr = unsafe { std::ptr::addr_of!((*a.d_tree_meta).rope_pos[0]) };
+        let d_kv_ptr = unsafe { std::ptr::addr_of!((*a.d_tree_meta).kv_slots[0]) };
+        let mut pending_ffn_inject = false;
+        let mut ffn_inj_is_part = false;
+        let is_q8_consumer = |dt: TensorDType| matches!(
+            dt,
+            TensorDType::Q6KSoa | TensorDType::Q6K | TensorDType::IQ4XS | TensorDType::IQ4NL
+            | TensorDType::Q4K | TensorDType::Q5K | TensorDType::Q8_0Soa | TensorDType::Q4_0Soa
+        );
+
+        for li in 0..n_layers {
+            let prev_sub = if pending_ffn_inject { Some(a.d_accum as *const f32) } else { None };
+            pending_ffn_inject = false;
+
+            let lw = &st.layers[li];
+            let (q8_attn, attn_inj_part) = Self::stage_gr_read_ex(
+                rt, cfg, st, prev_sub, 1, ffn_inj_is_part,
+                &lw.hc_attn_norm, &lw.hc_attn_down, &lw.hc_attn_up, Some(&lw.hc_attn_inject), 0, m, true,
+            )?;
+
+            if lw.is_qsa {
+                let qi = lw.local_qsa_idx;
+                let qp = lw.q_proj.as_ref().unwrap();
+                let kp = lw.k_proj.as_ref().unwrap();
+                let vp = lw.v_proj.as_ref().unwrap();
+                let op = lw.o_proj.as_ref().unwrap();
+
+                rt.linear_forward_ex(g, qp.ptr, qp.dtype, a.d_hidden, a.d_q_full, m, cfg.head_count * 2 * cfg.key_length, h, 1.0, false, q8_attn && is_q8_consumer(qp.dtype))?;
+                rt.linear_forward_ex(g, kp.ptr, kp.dtype, a.d_hidden, a.d_k, m, cfg.head_count_kv * cfg.key_length, h, 1.0, false, can_reuse_x_graph(qp.dtype, kp.dtype))?;
+                rt.linear_forward_ex(g, vp.ptr, vp.dtype, a.d_hidden, a.d_v, m, cfg.head_count_kv * cfg.value_length, h, 1.0, false, can_reuse_x_graph(kp.dtype, vp.dtype))?;
+
+                rt.qsa_split_norm_rope(
+                    g, a.d_q_full, a.d_q_cur, a.d_q_gate, a.d_k,
+                    lw.q_norm.as_ref().unwrap().ptr as *const f32,
+                    lw.k_norm.as_ref().unwrap().ptr as *const f32,
+                    d_rope_ptr, m, cfg.head_count, cfg.head_count_kv, cfg.key_length, cfg.rope_dim, cfg.rope_freq_base, cfg.rms_norm_eps,
+                )?;
+                let kc = st.qsa_k_cache[qi][slot_id];
+                let vc = st.qsa_v_cache[qi][slot_id];
+                rt.q8_kv_append(g, a.d_k, a.d_v, kc, vc, d_kv_ptr, m, cfg.head_count_kv, cfg.key_length)?;
+                rt.qsa_tree_attn_dmeta(
+                    g, a.d_q_cur, kc, vc, a.d_tree_meta, a.d_attn_out,
+                    m, cfg.head_count, cfg.head_count_kv, cfg.key_length, split_k,
+                )?;
+                let op_q8 = is_q8_consumer(op.dtype) && ((m * cfg.head_count * cfg.value_length) & 31) == 0;
+                if op_q8 {
+                    rt.qsa_apply_sigmoid_gate_q8(g, a.d_attn_out, a.d_q_gate, m * cfg.head_count * cfg.value_length)?;
+                } else {
+                    rt.qsa_apply_sigmoid_gate(g, a.d_attn_out, a.d_q_gate, m * cfg.head_count * cfg.value_length)?;
+                }
+                rt.linear_forward_ex(g, op.ptr, op.dtype, a.d_attn_out, a.d_sub_out, m, h, cfg.head_count * cfg.value_length, 1.0, false, op_q8)?;
+            } else {
+                let gi = lw.local_gdn_idx;
+                let qkv_w = lw.q_proj.as_ref().unwrap();
+                let gate_w = lw.k_proj.as_ref().unwrap();
+                let out_w = lw.o_proj.as_ref().unwrap();
+                let alpha_w = lw.ssm_alpha.as_ref().unwrap();
+                let beta_w = lw.ssm_beta.as_ref().unwrap();
+
+                rt.linear_forward_ex(g, qkv_w.ptr, qkv_w.dtype, a.d_hidden, a.d_q_full, m, 10240, h, 1.0, false, q8_attn && is_q8_consumer(qkv_w.dtype))?;
+                rt.linear_forward_ex(g, gate_w.ptr, gate_w.dtype, a.d_hidden, a.d_q_gate, m, 6144, h, 1.0, false, can_reuse_x_graph(qkv_w.dtype, gate_w.dtype))?;
+                rt.linear_forward_ex(g, alpha_w.ptr, alpha_w.dtype, a.d_hidden, a.d_k, m, cfg.ssm_time_step_rank, h, 1.0, false, can_reuse_x_graph(gate_w.dtype, alpha_w.dtype))?;
+                rt.linear_forward_ex(g, beta_w.ptr, beta_w.dtype, a.d_hidden, a.d_v, m, cfg.ssm_time_step_rank, h, 1.0, false, can_reuse_x_graph(alpha_w.dtype, beta_w.dtype))?;
+
+                let mut conv_snaps = QdSlotPtrs16 { p: [std::ptr::null_mut(); 16] };
+                let mut ssm_snaps = QdSlotPtrs16 { p: [std::ptr::null_mut(); 16] };
+                if gi < st.c1_conv_snap_flat.len() {
+                    for k in 0..st.c1_conv_snap_flat[gi].len().min(11) {
+                        conv_snaps.p[k] = st.c1_conv_snap_flat[gi][k] as *mut c_void;
+                        ssm_snaps.p[k] = st.c1_ssm_snap_flat[gi][k];
+                    }
+                }
+                rt.gdn_conv1d_silu_tree(
+                    g, a.d_q_full, lw.ssm_conv1d.as_ref().unwrap().ptr as *const f32,
+                    st.gdn_conv_states[gi][slot_id], conv_snaps, a.d_tree_meta, a.d_conv_out, m, 10240,
+                )?;
+                rt.gdn_recurrent_step_tree_f16s(
+                    g, a.d_conv_out, a.d_k, a.d_v, a.d_q_gate,
+                    lw.ssm_a.as_ref().unwrap().ptr as *const f32,
+                    lw.ssm_dt_bias.as_ref().unwrap().ptr as *const f32,
+                    lw.ssm_norm.as_ref().unwrap().ptr as *const f32,
+                    st.gdn_ssm_states[gi][slot_id], ssm_snaps, a.d_tree_meta, a.d_attn_out, m,
+                    cfg.ssm_time_step_rank, cfg.ssm_state_size, cfg.ssm_group_count, cfg.rms_norm_eps,
+                )?;
+                let out_q8 = is_q8_consumer(out_w.dtype) && cfg.ssm_state_size == 128;
+                rt.linear_forward_ex(g, out_w.ptr, out_w.dtype, a.d_attn_out, a.d_sub_out, m, h, 6144, 1.0, false, out_q8)?;
+            }
+
+            let (q8_ffn, ffn_inj_part) = Self::stage_gr_read_ex(
+                rt, cfg, st, Some(a.d_sub_out), 0, attn_inj_part,
+                &lw.hc_ffn_norm, &lw.hc_ffn_down, &lw.hc_ffn_up, Some(&lw.hc_ffn_inject), 1, m, true,
+            )?;
+            ffn_inj_is_part = ffn_inj_part;
+
+            let moe = &lw.moe;
+            if m <= 12 && moe.shexp_gate.dtype == TensorDType::IQ4XS && moe.shexp_up.dtype == TensorDType::IQ4XS && h % 256 == 0 {
+                rt.shexp_mt_gate_up_silu_iq4_xs(g, moe.shexp_gate.ptr, moe.shexp_up.ptr, a.d_hidden, a.d_act, m, h, cfg.shared_ffn_len)?;
+                let reuse_q8 = moe.gate_inp.dtype == TensorDType::Q8_0Soa;
+                rt.linear_forward_ex(g, moe.gate_inp.ptr, moe.gate_inp.dtype, a.d_hidden, a.d_router, m, cfg.expert_count, h, 1.0, false, reuse_q8)?;
+            } else if m <= 12 && moe.shexp_gate.dtype == TensorDType::IQ4XS && moe.shexp_up.dtype == TensorDType::Q4K && h % 256 == 0 {
+                rt.shexp_mt_gate_up_silu_iq4xs_q4k(g, moe.shexp_gate.ptr, moe.shexp_up.ptr, a.d_hidden, a.d_act, m, h, cfg.shared_ffn_len)?;
+                let reuse_q8 = moe.gate_inp.dtype == TensorDType::Q8_0Soa;
+                rt.linear_forward_ex(g, moe.gate_inp.ptr, moe.gate_inp.dtype, a.d_hidden, a.d_router, m, cfg.expert_count, h, 1.0, false, reuse_q8)?;
+            } else {
+                rt.linear_forward_ex(g, moe.shexp_gate.ptr, moe.shexp_gate.dtype, a.d_hidden, a.d_gate, m, cfg.shared_ffn_len, h, 1.0, false, q8_ffn && is_q8_consumer(moe.shexp_gate.dtype))?;
+                rt.linear_forward_ex(g, moe.shexp_up.ptr, moe.shexp_up.dtype, a.d_hidden, a.d_up, m, cfg.shared_ffn_len, h, 1.0, false, can_reuse_x_graph(moe.shexp_gate.dtype, moe.shexp_up.dtype))?;
+                rt.linear_forward_ex(g, moe.gate_inp.ptr, moe.gate_inp.dtype, a.d_hidden, a.d_router, m, cfg.expert_count, h, 1.0, false, can_reuse_x_graph(moe.shexp_up.dtype, moe.gate_inp.dtype))?;
+                rt.silu_mul(g, a.d_gate, a.d_up, a.d_act, m * cfg.shared_ffn_len)?;
+            }
+            rt.linear_forward(g, moe.shexp_down.ptr, moe.shexp_down.dtype, a.d_act, a.d_accum, m, h, cfg.shared_ffn_len, false)?;
+            rt.shared_expert_gate_scale(g, a.d_hidden, moe.shexp_gate_inp.ptr as *const f32, a.d_accum, m, h)?;
+            rt.moe_router_topk(g, a.d_router, a.d_topk_ids, a.d_topk_w, m, cfg.expert_count, k_used)?;
+            rt.moe_hot_grouped_from_topk(
+                g, a.d_topk_ids, a.d_topk_w,
+                moe.d_exp_gate_ptrs as *const *const c_void,
+                moe.d_exp_up_ptrs as *const *const c_void,
+                moe.d_exp_down_ptrs as *const *const c_void,
+                std::ptr::null(), -1,
+                moe.hot_gate_dtype, moe.hot_down_dtype,
+                a.d_hidden, a.d_act, a.d_accum,
+                m, cfg.expert_count, k_used, h, cfg.expert_ffn_len,
+            )?;
+            if li + 1 < n_layers {
+                pending_ffn_inject = true;
+            } else {
+                let ffn_inj_ptr = unsafe { a.d_gr_inj.add(BATCH_PREFILL_CHUNK * 16) };
+                if ffn_inj_is_part {
+                    rt.gr_inject_add_part(g, a.d_h4, a.d_accum, ffn_inj_ptr, m, hc, h)?;
+                } else {
+                    rt.gr_inject_add(g, a.d_h4, a.d_accum, ffn_inj_ptr, m, hc, h)?;
+                }
+            }
+        }
+
+        if has_logits {
+            if let (Some(out_w), Some(out_norm), Some(out_down), Some(out_up)) = (
+                st.output_weight.as_ref(),
+                st.output_hc_norm.as_ref(),
+                st.output_hc_down.as_ref(),
+                st.output_hc_up.as_ref(),
+            ) {
+                let (out_q8, _) = Self::stage_gr_read_ex(rt, cfg, st, None, 0, false, out_norm, out_down, out_up, None, 0, m, is_q8_consumer(out_w.dtype))?;
+                rt.linear_forward_ex(g, out_w.ptr, out_w.dtype, a.d_hidden, a.d_logits, m, cfg.vocab_size, h, 1.0, false, out_q8)?;
+                if graph_mode == 1 {
+                    rt.argmax_batch_launch(g, a.d_logits, m, cfg.vocab_size)?;
+                } else if graph_mode == 2 {
+                    rt.sample_batch_gumbel_launch(g, a.d_logits, a.d_sample_meta, m, cfg.vocab_size)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Execute ONE pipeline stage for C1 CUDA-Graphed TreeWY Speculative Verification (`2 <= m <= 8` nodes!)
+    #[allow(clippy::too_many_arguments)]
+    fn run_stage_decode_tree(
+        rt: &CudaRuntime,
+        cfg: &Qwen4ExpConfig,
+        st: &mut PipelineStage,
+        slot_id: usize,
+        tm: &QdTreeMeta,
+        sample_meta: Option<&QdSampleMeta>,
+        logits_out: Option<&mut [f32]>,
+    ) -> Result<(u64, u64)> {
+        let m = tm.tree_len as usize;
+        let g = st.gpu_slot;
+        let a = &st.arena;
+        let k_used = cfg.expert_used_count;
+
+        rt.upload_bytes(g, a.d_tree_meta as *mut c_void, unsafe {
+            std::slice::from_raw_parts((tm as *const QdTreeMeta) as *const u8, std::mem::size_of::<QdTreeMeta>())
+        }, false)?;
+
+        let total_len = (tm.tree_base + tm.tree_len) as usize;
+        let (regime, split_k): (u8, usize) = if total_len < 8192 {
+            (0, 8)
+        } else {
+            (1, 32)
+        };
+        let has_logits = logits_out.is_some();
+        let packed_out = logits_out.as_ref().map(|l| l.len() == m).unwrap_or(false);
+        let graph_mode: u8 = if !has_logits {
+            0
+        } else if packed_out && sample_meta.is_some() {
+            2
+        } else if packed_out {
+            1
+        } else {
+            0
+        };
+        if graph_mode == 2 {
+            if let Some(sm) = sample_meta {
+                rt.upload_bytes(g, a.d_sample_meta as *mut c_void, unsafe {
+                    std::slice::from_raw_parts((sm as *const QdSampleMeta) as *const u8, std::mem::size_of::<QdSampleMeta>())
+                }, false)?;
+            }
+        }
+        let key = (slot_id, m, regime, graph_mode);
+        let exec = if let Some(&cached) = st.tree_graphs.0.get(&key) {
+            cached
+        } else {
+            if st.tree_graphs.0.len() >= 14 {
+                rt.sync_gpu(g)?;
+                if let Some(oldest_k) = st.tree_graphs.1.pop_front() {
+                    if let Some(old_ge) = st.tree_graphs.0.remove(&oldest_k) {
+                        rt.graph_destroy(g, old_ge);
+                    }
+                }
+            }
+            rt.moe_init_carveouts(g)?;
+            rt.graph_begin_capture(g)?;
+            Self::launch_stage_decode_tree_graph_body(rt, cfg, st, slot_id, m, split_k, has_logits, graph_mode)?;
+            let ge = rt.graph_end_capture(g)?;
+            st.tree_graphs.0.insert(key, ge);
+            st.tree_graphs.1.push_back(key);
+            ge
+        };
+        rt.graph_launch(g, exec)?;
+
+        if let Some(l_out) = logits_out {
+            if graph_mode == 1 {
+                let mut tok_ids = vec![0u32; m];
+                rt.argmax_batch_readback(g, m, &mut tok_ids)?;
+                for ti in 0..m {
+                    l_out[ti] = f32::from_bits(tok_ids[ti]);
+                }
+            } else if graph_mode == 2 {
+                let mut tok_ids = vec![0u32; m];
+                rt.sample_batch_gumbel_readback(g, m, &mut tok_ids)?;
+                for ti in 0..m {
+                    l_out[ti] = f32::from_bits(tok_ids[ti]);
+                }
+            } else {
+                rt.download_f32(g, &mut l_out[..m * cfg.vocab_size], a.d_logits)?;
+            }
+        }
+        Ok(((st.layers.len() * m * k_used) as u64, 0))
     }
 
     /// Execute ONE pipeline stage (`st`) for a **Batched Multi-Slot Decode Group (`B = 1..4` users × `spec_s = 1..5` tokens!)**
@@ -1739,6 +2471,7 @@ impl PipelineBatchEngine {
         positions: &[i32],
         rope_deltas: &[i32],
         spec_s: usize,
+        snap_pool_mode: u8,
         cv_scale: f32,
         sample_meta: Option<&QdSampleMeta>,
         logits_out: Option<&mut [f32]>,
@@ -1773,14 +2506,11 @@ impl PipelineBatchEngine {
                 std::slice::from_raw_parts((&meta as *const QdBatchStepMeta) as *const u8, std::mem::size_of::<QdBatchStepMeta>())
             }, false)?;
 
-            let (regime, split_k): (u8, usize) = if max_len < 48 {
-                (0, 0)
-            } else if max_len < 256 {
-                (1, 8)
-            } else if max_len < 16384 {
-                (2, 16)
+            // 2-regime CUDA Graph keying: eliminates 3x mid-request recapture spikes across 1..8192 tokens!
+            let (regime, split_k): (u8, usize) = if max_len < 8192 {
+                (0, 8)
             } else {
-                (3, 32)
+                (1, 32)
             };
             let has_logits = logits_out.is_some();
             let packed_out = logits_out.as_ref().map(|l| l.len() == m).unwrap_or(false);
@@ -1800,23 +2530,29 @@ impl PipelineBatchEngine {
                     }, false)?;
                 }
             }
-            let key = (b, spec_s, regime, graph_mode);
-            let exec = if let Some(&cached) = st.decode_graphs.get(&key) {
-                cached
-            } else {
-                // Bounded CUDA Graph cache (<= 10 graphs/stage) prevents driver-side graph VRAM growth!
-                if st.decode_graphs.len() >= 10 {
-                    rt.sync_gpu(g)?;
-                    for (_, old) in st.decode_graphs.drain() {
-                        rt.graph_destroy(g, old);
+            let key = (b, spec_s, regime, graph_mode, snap_pool_mode);
+            let exec = {
+                let mut gcache = st.decode_graphs.lock().unwrap();
+                if let Some(&cached) = gcache.0.get(&key) {
+                    cached
+                } else {
+                    // Bounded 20-entry single-LRU CUDA Graph cache (keeps >200 MiB GPU 1 headroom after full torture!)
+                    if gcache.0.len() >= 20 {
+                        rt.sync_gpu(g)?;
+                        if let Some(oldest_k) = gcache.1.pop_front() {
+                            if let Some(old_ge) = gcache.0.remove(&oldest_k) {
+                                rt.graph_destroy(g, old_ge);
+                            }
+                        }
                     }
+                    rt.moe_init_carveouts(g)?;
+                    rt.graph_begin_capture(g)?;
+                    Self::launch_stage_decode_graph_body(rt, cfg, st, b, spec_s, split_k, has_logits, graph_mode, snap_pool_mode)?;
+                    let ge = rt.graph_end_capture(g)?;
+                    gcache.0.insert(key, ge);
+                    gcache.1.push_back(key);
+                    ge
                 }
-                rt.moe_init_carveouts(g)?;
-                rt.graph_begin_capture(g)?;
-                Self::launch_stage_decode_graph_body(rt, cfg, st, b, spec_s, split_k, has_logits, graph_mode)?;
-                let ge = rt.graph_end_capture(g)?;
-                st.decode_graphs.insert(key, ge);
-                ge
             };
             rt.graph_launch(g, exec)?;
 
@@ -2343,6 +3079,68 @@ impl PipelineBatchEngine {
         let hc = cfg.hc_count;
         let k_used = cfg.expert_used_count;
 
+        // 1-LAUNCH FULL-STAGE CUDA-GRAPHED SHORT-PREFILL FAST PATH (m <= 12, text-only, no CV):
+        // Collapses all 22-26 layers (~600 kernels) of short/pipelined delta chunks (e.g. Agent 2.5K 11+8!) into ONE cudaGraphLaunch!
+        let use_pf_graph = std::env::var("QD_BATCH_GRAPH").map(|v| v != "0").unwrap_or(true);
+        if st.all_layers_resident && m >= 1 && m <= 12 && mrope_thw.is_none() && cv_scale == 0.0 && use_pf_graph {
+            let mut meta = QdBatchStepMeta { slot_ids: [0; 8], start_pos: [0; 8], pos_flat: [0; 24] };
+            meta.slot_ids[0] = slot_id as i32;
+            meta.start_pos[0] = start_pos as i32;
+            for s in 0..m {
+                meta.pos_flat[s] = (start_pos + s) as i32;
+            }
+            rt.upload_bytes(g, a.d_step_meta as *mut c_void, unsafe {
+                std::slice::from_raw_parts((&meta as *const QdBatchStepMeta) as *const u8, std::mem::size_of::<QdBatchStepMeta>())
+            }, false)?;
+
+            let max_len = start_pos + m;
+            let (regime, split_k): (u8, usize) = if max_len < 8192 { (0, 8) } else { (1, 32) };
+            let has_logits = compute_last_logits && logits_out.is_some();
+            let graph_mode: u8 = if !has_logits {
+                0
+            } else if logits_out.as_ref().map(|l| l.len() == 1).unwrap_or(false) {
+                4
+            } else {
+                3
+            };
+            let key = (1usize, m, regime, graph_mode, 3u8);
+            let exec = {
+                let mut gcache = st.prefill_graphs.lock().unwrap();
+                if let Some(&cached) = gcache.0.get(&key) {
+                    cached
+                } else {
+                    if gcache.0.len() >= 12 {
+                        rt.sync_gpu(g)?;
+                        if let Some(oldest_k) = gcache.1.pop_front() {
+                            if let Some(old_ge) = gcache.0.remove(&oldest_k) {
+                                rt.graph_destroy(g, old_ge);
+                            }
+                        }
+                    }
+                    rt.moe_init_carveouts(g)?;
+                    rt.graph_begin_capture(g)?;
+                    Self::launch_stage_decode_graph_body(rt, cfg, st, 1, m, split_k, has_logits, graph_mode, 3)?;
+                    let ge = rt.graph_end_capture(g)?;
+                    gcache.0.insert(key, ge);
+                    gcache.1.push_back(key);
+                    ge
+                }
+            };
+            rt.graph_launch(g, exec)?;
+            if has_logits {
+                if let Some(l_out) = logits_out {
+                    if graph_mode == 4 {
+                        let mut tok_id = [0u32; 1];
+                        rt.argmax_batch_readback(g, 1, &mut tok_id)?;
+                        l_out[0] = f32::from_bits(tok_id[0]);
+                    } else {
+                        rt.download_f32(g, &mut l_out[..cfg.vocab_size], a.d_logits)?;
+                    }
+                }
+            }
+            return Ok(((st.layers.len() * m * k_used) as u64, 0));
+        }
+
         let pos_host: Vec<i32> = (0..m).map(|i| (start_pos + i) as i32).collect();
         rt.upload_bytes(g, a.d_pos as *mut c_void, unsafe {
             std::slice::from_raw_parts(pos_host.as_ptr() as *const u8, m * 4)
@@ -2381,7 +3179,7 @@ impl PipelineBatchEngine {
                 let vp = lw.v_proj.as_ref().unwrap();
                 let op = lw.o_proj.as_ref().unwrap();
 
-                rt.linear_forward_ex(g, qp.ptr, qp.dtype, a.d_hidden, a.d_q_full, m, cfg.head_count * 2 * cfg.key_length, h, 1.0, false, m >= 24 && qp.dtype != TensorDType::W4NL64)?;
+                rt.linear_forward_ex(g, qp.ptr, qp.dtype, a.d_hidden, a.d_q_full, m, cfg.head_count * 2 * cfg.key_length, h, 1.0, false, m >= 16 && qp.dtype != TensorDType::W4NL64)?;
                 rt.qsa_split_q_gate(g, a.d_q_full, a.d_q_cur, a.d_q_gate, m, cfg.head_count, cfg.key_length)?;
                 rt.linear_forward_ex(g, kp.ptr, kp.dtype, a.d_hidden, a.d_k, m, cfg.head_count_kv * cfg.key_length, h, 1.0, false, can_reuse_x(qp.dtype, kp.dtype, m))?;
                 rt.linear_forward_ex(g, vp.ptr, vp.dtype, a.d_hidden, a.d_v, m, cfg.head_count_kv * cfg.value_length, h, 1.0, false, can_reuse_x(kp.dtype, vp.dtype, m))?;
@@ -2403,7 +3201,7 @@ impl PipelineBatchEngine {
                 rt.q8_kv_append(g, a.d_k, a.d_v, st.qsa_k_cache[qi][slot_id], st.qsa_v_cache[qi][slot_id], a.d_pos, m, cfg.head_count_kv, cfg.key_length)?;
                 rt.qsa_causal_attn(g, a.d_q_cur, st.qsa_k_cache[qi][slot_id], st.qsa_v_cache[qi][slot_id], a.d_attn_out, m, start_pos, cfg.head_count, cfg.head_count_kv, cfg.key_length)?;
                 rt.qsa_apply_sigmoid_gate(g, a.d_attn_out, a.d_q_gate, m * cfg.head_count * cfg.value_length)?;
-                rt.linear_forward_ex(g, op.ptr, op.dtype, a.d_attn_out, a.d_sub_out, m, h, cfg.head_count * cfg.value_length, 1.0, false, m >= 24 && op.dtype != TensorDType::W4NL64)?;
+                rt.linear_forward_ex(g, op.ptr, op.dtype, a.d_attn_out, a.d_sub_out, m, h, cfg.head_count * cfg.value_length, 1.0, false, m >= 16 && op.dtype != TensorDType::W4NL64)?;
             } else {
                 let gi = lw.local_gdn_idx;
                 let qkv_w = lw.q_proj.as_ref().unwrap();
@@ -2412,7 +3210,7 @@ impl PipelineBatchEngine {
                 let alpha_w = lw.ssm_alpha.as_ref().unwrap();
                 let beta_w = lw.ssm_beta.as_ref().unwrap();
 
-                rt.linear_forward_ex(g, qkv_w.ptr, qkv_w.dtype, a.d_hidden, a.d_q_full, m, 10240, h, 1.0, false, m >= 24 && qkv_w.dtype != TensorDType::W4NL64)?;
+                rt.linear_forward_ex(g, qkv_w.ptr, qkv_w.dtype, a.d_hidden, a.d_q_full, m, 10240, h, 1.0, false, m >= 16 && qkv_w.dtype != TensorDType::W4NL64)?;
                 rt.linear_forward_ex(g, gate_w.ptr, gate_w.dtype, a.d_hidden, a.d_q_gate, m, 6144, h, 1.0, false, can_reuse_x(qkv_w.dtype, gate_w.dtype, m))?;
                 rt.linear_forward_ex(g, alpha_w.ptr, alpha_w.dtype, a.d_hidden, a.d_k, m, cfg.ssm_time_step_rank, h, 1.0, false, can_reuse_x(gate_w.dtype, alpha_w.dtype, m))?;
                 rt.linear_forward_ex(g, beta_w.ptr, beta_w.dtype, a.d_hidden, a.d_v, m, cfg.ssm_time_step_rank, h, 1.0, false, can_reuse_x(alpha_w.dtype, beta_w.dtype, m))?;
@@ -2424,27 +3222,37 @@ impl PipelineBatchEngine {
                     lw.ssm_norm.as_ref().unwrap().ptr as *const f32,
                     st.gdn_ssm_states[gi][slot_id], a.d_attn_out, m, cfg.ssm_time_step_rank, cfg.ssm_state_size, cfg.ssm_group_count, cfg.rms_norm_eps,
                 )?;
-                rt.linear_forward_ex(g, out_w.ptr, out_w.dtype, a.d_attn_out, a.d_sub_out, m, h, 6144, 1.0, false, m >= 24 && out_w.dtype != TensorDType::W4NL64)?;
+                rt.linear_forward_ex(g, out_w.ptr, out_w.dtype, a.d_attn_out, a.d_sub_out, m, h, 6144, 1.0, false, m >= 16 && out_w.dtype != TensorDType::W4NL64)?;
             }
 
             Self::stage_gr_read(rt, cfg, st, Some(a.d_sub_out), &lw.hc_ffn_norm, &lw.hc_ffn_down, &lw.hc_ffn_up, Some(&lw.hc_ffn_inject), m)?;
 
             let moe = &lw.moe;
-            rt.linear_forward_ex(g, moe.shexp_gate.ptr, moe.shexp_gate.dtype, a.d_hidden, a.d_gate, m, cfg.shared_ffn_len, h, 1.0, false, m >= 24 && moe.shexp_gate.dtype != TensorDType::W4NL64)?;
-            rt.linear_forward_ex(g, moe.shexp_up.ptr, moe.shexp_up.dtype, a.d_hidden, a.d_up, m, cfg.shared_ffn_len, h, 1.0, false, can_reuse_x(moe.shexp_gate.dtype, moe.shexp_up.dtype, m))?;
-            rt.linear_forward_ex(g, moe.gate_inp.ptr, moe.gate_inp.dtype, a.d_hidden, a.d_router, m, cfg.expert_count, h, 1.0, false, can_reuse_x(moe.shexp_up.dtype, moe.gate_inp.dtype, m))?;
-            rt.silu_mul(g, a.d_gate, a.d_up, a.d_act, m * cfg.shared_ffn_len)?;
+            if m <= 12 && moe.shexp_gate.dtype == TensorDType::IQ4XS && moe.shexp_up.dtype == TensorDType::IQ4XS && h % 256 == 0 {
+                rt.shexp_mt_gate_up_silu_iq4_xs(g, moe.shexp_gate.ptr, moe.shexp_up.ptr, a.d_hidden, a.d_act, m, h, cfg.shared_ffn_len)?;
+                let reuse_q8 = moe.gate_inp.dtype == TensorDType::Q8_0Soa;
+                rt.linear_forward_ex(g, moe.gate_inp.ptr, moe.gate_inp.dtype, a.d_hidden, a.d_router, m, cfg.expert_count, h, 1.0, false, reuse_q8)?;
+            } else if m <= 12 && moe.shexp_gate.dtype == TensorDType::IQ4XS && moe.shexp_up.dtype == TensorDType::Q4K && h % 256 == 0 {
+                rt.shexp_mt_gate_up_silu_iq4xs_q4k(g, moe.shexp_gate.ptr, moe.shexp_up.ptr, a.d_hidden, a.d_act, m, h, cfg.shared_ffn_len)?;
+                let reuse_q8 = moe.gate_inp.dtype == TensorDType::Q8_0Soa;
+                rt.linear_forward_ex(g, moe.gate_inp.ptr, moe.gate_inp.dtype, a.d_hidden, a.d_router, m, cfg.expert_count, h, 1.0, false, reuse_q8)?;
+            } else {
+                rt.linear_forward_ex(g, moe.shexp_gate.ptr, moe.shexp_gate.dtype, a.d_hidden, a.d_gate, m, cfg.shared_ffn_len, h, 1.0, false, m >= 16 && moe.shexp_gate.dtype != TensorDType::W4NL64)?;
+                rt.linear_forward_ex(g, moe.shexp_up.ptr, moe.shexp_up.dtype, a.d_hidden, a.d_up, m, cfg.shared_ffn_len, h, 1.0, false, can_reuse_x(moe.shexp_gate.dtype, moe.shexp_up.dtype, m))?;
+                rt.linear_forward_ex(g, moe.gate_inp.ptr, moe.gate_inp.dtype, a.d_hidden, a.d_router, m, cfg.expert_count, h, 1.0, false, can_reuse_x(moe.shexp_up.dtype, moe.gate_inp.dtype, m))?;
+                rt.silu_mul(g, a.d_gate, a.d_up, a.d_act, m * cfg.shared_ffn_len)?;
+            }
             rt.linear_forward(g, moe.shexp_down.ptr, moe.shexp_down.dtype, a.d_act, a.d_accum, m, h, cfg.shared_ffn_len, false)?;
             rt.shared_expert_gate_scale(g, a.d_hidden, moe.shexp_gate_inp.ptr as *const f32, a.d_accum, m, h)?;
             rt.moe_router_topk(g, a.d_router, a.d_topk_ids, a.d_topk_w, m, cfg.expert_count, k_used)?;
 
-            // v11.0 SINGLE-LAUNCH FUSED GROUPED VOLTA HMMA.884 IN-REGISTER DEQUANT MoE PREFILL (m > 64, 100% resident):
-            // Keeps short prompts (m <= 64) on exact dp4a moe_hot_grouped_from_topk for optimal 4U/8U TTFT & Slot0-Greedy=EXACT!
+            // 512-expert MoE HMMA crossover: average tokens/expert = m*10/512.
+            // For m < 96, exact dp4a moe_hot_grouped_from_topk beats FP16 HMMA dequant (saves -42ms on 32K Turn-2 m=65!).
             let can_pf_hmma = matches!(moe.hot_gate_dtype, TensorDType::IQ2S | TensorDType::IQ3XXS | TensorDType::IQ3S | TensorDType::IQ4XS)
                 && moe.hot_up_dtype == moe.hot_gate_dtype
                 && matches!(moe.hot_down_dtype, TensorDType::IQ4NL | TensorDType::Q2_0)
                 && std::env::var("QD_PF_HMMA").map(|v| v != "0").unwrap_or(true);
-            if m > 64 && m <= 4096 && !moe.d_exp_gate_ptrs.is_null() && can_pf_hmma {
+            if m >= 96 && m <= 4096 && !moe.d_exp_gate_ptrs.is_null() && can_pf_hmma {
                 rt.moe_prefill_hmma_from_topk(
                     g, a.d_topk_ids, a.d_topk_w,
                     moe.d_exp_gate_ptrs as *const *const c_void,
@@ -2475,10 +3283,10 @@ impl PipelineBatchEngine {
                 && moe.hot_up_dtype == TensorDType::Q4K
                 && moe.hot_down_dtype == TensorDType::Q5_1;
             let can_fused_iq = is_iq_fused_moe(moe.hot_gate_dtype, moe.hot_up_dtype, moe.hot_down_dtype);
-            if m <= 64 && !moe.d_exp_gate_ptrs.is_null() && (can_fused_q4k || can_fused_iq) {
+            if m < 96 && !moe.d_exp_gate_ptrs.is_null() && (can_fused_q4k || can_fused_iq) {
                 let mut t0 = 0usize;
                 while t0 < m {
-                    let take = (m - t0).min(16);
+                    let take = (m - t0).min(68);
                     let ids_p = unsafe { a.d_topk_ids.add(t0 * k_used) };
                     let w_p   = unsafe { a.d_topk_w.add(t0 * k_used) };
                     let x_p   = unsafe { a.d_hidden.add(t0 * h) };
@@ -2501,7 +3309,7 @@ impl PipelineBatchEngine {
                         rt.control_vector_steer(g, a.d_accum, cv.ptr as *const f32, cv_scale, m, h)?;
                     }
                 }
-                if li + 1 < st.layers.len() && (m == 1 || m >= 8) {
+                if li + 1 < st.layers.len() {
                     pending_ffn_inject = true;
                 } else {
                     rt.gr_inject_add(g, a.d_h4, a.d_accum, a.d_gr_inj, m, hc, h)?;
@@ -2824,7 +3632,8 @@ impl PipelineBatchEngine {
         let prof_b = std::env::var("QD_BATCH_PROF").map(|v| v == "1").unwrap_or(false);
 
         // Track whether Group B currently has an in-flight Stage-0 output already sitting on GPU 1 `d_h4`!
-        let mut staged_on_gpu1: Option<(Vec<usize>, Vec<i32>, Vec<i32>, usize, f32)> = None;
+        let mut staged_on_gpu1: Option<(Vec<usize>, Vec<i32>, Vec<i32>, usize, u8, f32)> = None;
+        let mut idle_since: Option<Instant> = None;
         let gpu_sample_on = std::env::var("QD_GPU_SAMPLE").map(|v| v != "0").unwrap_or(true);
         let cert_lmh_active = self.stages.last().map(|s| !s.cert_head_q4.is_null()).unwrap_or(false);
         let build_sample_meta = |sids: &[usize], start_poss: &[i32], spec_s: usize, sls: &[Option<ActiveSlot>]| -> (usize, Option<QdSampleMeta>) {
@@ -2884,8 +3693,18 @@ impl PipelineBatchEngine {
                         Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
                     }
                 } else {
-                    match rx.recv_timeout(Duration::from_millis(20)) {
+                    // 3-Tier Idle Power Backoff (1ms hot -> 5ms warm -> 20ms deep idle): <1% CPU & instant wake!
+                    let idle_start = *idle_since.get_or_insert_with(Instant::now);
+                    let wait_ms = if idle_start.elapsed() < Duration::from_millis(200) {
+                        1
+                    } else if idle_start.elapsed() < Duration::from_secs(5) {
+                        5
+                    } else {
+                        20
+                    };
+                    match rx.recv_timeout(Duration::from_millis(wait_ms)) {
                         Ok(mut req) => {
+                            idle_since = None;
                             if let Err(e) = self.prepare_request(&mut req) {
                                 let _ = req.reply_tx.send(BatchStreamEvent::Error(format!("{}", e)));
                             } else {
@@ -2897,6 +3716,8 @@ impl PipelineBatchEngine {
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
+            } else {
+                idle_since = None;
             }
             loop {
                 match rx.try_recv() {
@@ -2946,19 +3767,53 @@ impl PipelineBatchEngine {
                     let _ = req.reply_tx.send(BatchStreamEvent::Error("Prompt empty or exceeds max_seq_len".into()));
                     continue;
                 }
-                self.reset_slot_state(sid)?;
                 let cache_ns = self.slot_cache_ns(&req.params);
-                let (cached, mtp_park_restored) = if req.image_embeds.is_some() || need_mega {
-                    (0, false)
+                let t_rest = Instant::now();
+                let (cached, pending_mtp_restore) = if req.image_embeds.is_some() || need_mega {
+                    (0, None)
                 } else {
                     self.try_restore_parked(sid, &req.prompt_tokens, cache_ns)?
                 };
+                let mtp_park_restored = pending_mtp_restore.is_some();
+                if prof_b && cached > 0 {
+                    eprintln!("[QD_RESTORE] sid={} cached={} total={} mtp_rest={} ms={:.2}", sid, cached, req.prompt_tokens.len(), mtp_park_restored, t_rest.elapsed().as_secs_f64() * 1000.0);
+                }
+                if need_mega {
+                    for kv_s in &mut self.slot_kv_state { kv_s.1.clear(); }
+                }
+                if cached == 0 {
+                    self.reset_slot_state(sid)?;
+                }
                 let mut shield = SteeringAutoShield::new(&self.tokenizer);
-                for &t in &req.prompt_tokens[..cached] { shield.observe_token(t); }
+                if self.cv_cfg.auto_shield {
+                    for &t in &req.prompt_tokens[..cached] { shield.observe_token(t); }
+                }
                 let all_tokens = req.prompt_tokens[..cached].to_vec();
-                let mut prompt_lookup = PromptLookupIndex::new(4096);
-                let img_pad_id = self.cfg.ple_image_token_id;
-                prompt_lookup.extend_sanitized(&req.prompt_tokens, img_pad_id, v_sz as u32);
+                let cpu_drafter = HybridCpuDrafter::new(
+                    Arc::clone(&self.syntax_lexicon),
+                    req.prompt_tokens.len().clamp(256, 8192),
+                );
+                // Defer cpu_drafter.prime_prompt(&req.prompt_tokens) until AFTER Token #1 is sent (saves ~2-3ms TTFT!)
+                let (early_sys_end, early_user_end) = if req.image_embeds.is_none()
+                    && !need_mega
+                    && req.prompt_tokens.len() <= MAX_PARK_TOKENS
+                {
+                    let (se, ue) = Self::find_early_boundaries(
+                        &req.prompt_tokens,
+                        self.tokenizer.im_start_id,
+                        self.tokenizer.im_end_id,
+                    );
+                    let se_ok = se.filter(|&p| {
+                        p > cached && !self.park_cache.contains_prefix(cache_ns, &req.prompt_tokens[..p])
+                    });
+                    // Only park early_user_end when >= 256 new tokens were prefilled (NEVER stall Token #1 on small multi-turn deltas!)
+                    let ue_ok = ue.filter(|&p| {
+                        p >= cached + 256 && !self.park_cache.contains_prefix(cache_ns, &req.prompt_tokens[..p])
+                    });
+                    (se_ok, ue_ok)
+                } else {
+                    (None, None)
+                };
                 let guard = ThinkingGuard::new_active(
                     req.enable_thinking && req.chat_messages.is_some(),
                     req.params.thinking_budget,
@@ -2990,9 +3845,17 @@ impl PipelineBatchEngine {
                     first_token_at: None,
                     is_mega_exclusive: need_mega,
                     draft_tokens: Vec::new(),
+                    draft_tree: None,
                     mtp_ready: false,
                     mtp_park_restored,
-                    prompt_lookup,
+                    pending_mtp_restore,
+                    mtp_skipped_last_step: false,
+                    mtp_skipped_tok: 0,
+                    cpu_drafter,
+                    cpu_drafter_primed: false,
+                    soft_loop: BilingualSoftLoopGuard::new(),
+                    early_sys_end,
+                    early_user_end,
                     cache_ns,
                     spec_acc_ewma: 0.65,
                     spec_steps: 0,
@@ -3006,15 +3869,16 @@ impl PipelineBatchEngine {
                 .map(|(i, _)| i);
 
             if prefill_sid.is_some() && staged_on_gpu1.is_some() {
-                let (sids_1, pos_1, del_1, spec_1, cv_1) = staged_on_gpu1.take().unwrap();
+                let (sids_1, pos_1, del_1, spec_1, spm_1, cv_1) = staged_on_gpu1.take().unwrap();
                 let (n1, sm_1) = build_sample_meta(&sids_1, &pos_1, spec_1, &slots);
                 let (hh, cm) = Self::run_stage_decode_group(
                     &self.rt, &self.cfg, &self.archive, &mut self.stages[1],
-                    &sids_1, &pos_1, &del_1, spec_1, cv_1, sm_1.as_ref(), Some(&mut logits_b[..n1]),
+                    &sids_1, &pos_1, &del_1, spec_1, spm_1, cv_1, sm_1.as_ref(), Some(&mut logits_b[..n1]),
                 )?;
                 total_hot += hh;
                 total_cold += cm;
-                self.finish_spec_group(&mut slots, &sids_1, &pos_1, spec_1, &logits_b[..n1])?;
+                let single_now = slots.iter().filter(|s| s.is_some()).count() == 1;
+                self.finish_spec_group(&mut slots, &sids_1, &pos_1, spec_1, spm_1, single_now, &logits_b[..n1])?;
             }
 
             // 4. v12.0 In-Flight Shared Prefix Cache + Pipelined Multi-Slot Short Prefill + Chunked 2-Stage Pipeline Prefill!
@@ -3127,11 +3991,12 @@ impl PipelineBatchEngine {
                         self.park_slot(leader, &prefix_toks, leader_ns, false)?;
                         for &peer in &matching_peers {
                             let peer_prompt = slots[peer].as_ref().unwrap().prompt_tokens.clone();
-                            let (restored, mtp_rest) = self.try_restore_parked(peer, &peer_prompt, leader_ns)?;
+                            let (restored, pending_mtp) = self.try_restore_parked(peer, &peer_prompt, leader_ns)?;
                             if restored > 0 {
                                 let sl_p = slots[peer].as_mut().unwrap();
                                 sl_p.cached_prefix_tokens = restored;
-                                sl_p.mtp_park_restored = mtp_rest;
+                                sl_p.mtp_park_restored = pending_mtp.is_some();
+                                sl_p.pending_mtp_restore = pending_mtp;
                                 sl_p.prefill_offset = restored;
                                 sl_p.seq_len = restored;
                                 sl_p.all_tokens = peer_prompt[..restored].to_vec();
@@ -3149,7 +4014,8 @@ impl PipelineBatchEngine {
                     slots.iter().enumerate()
                         .filter_map(|(i, s)| s.as_ref().and_then(|sl| {
                             let rem = sl.prompt_tokens.len().saturating_sub(sl.prefill_offset);
-                            if sl.is_prefilling() && !sl.is_mega_exclusive && rem <= BATCH_PREFILL_CHUNK {
+                            let needs_early = sl.early_sys_end.is_some() || sl.early_user_end.is_some();
+                            if sl.is_prefilling() && !sl.is_mega_exclusive && !needs_early && rem <= BATCH_PREFILL_CHUNK {
                                 Some((i, rem))
                             } else {
                                 None
@@ -3162,7 +4028,8 @@ impl PipelineBatchEngine {
                 short_sids.sort_by_key(|&(_, rem)| rem);
 
                 if short_sids.len() >= 2 {
-                    let take_n = if any_decoding { short_sids.len().min(2) } else { short_sids.len() };
+                    let all_tiny = short_sids.iter().all(|&(_, rem)| rem <= 128);
+                    let take_n = if any_decoding && !all_tiny { short_sids.len().min(2) } else { short_sids.len() };
                     let mut items: Vec<(usize, Vec<u32>, usize, f32, Option<Vec<f32>>, usize, Option<Vec<[i32; 3]>>)> = Vec::with_capacity(take_n);
                     for &(s_i, _) in &short_sids[..take_n] {
                         let sl = slots[s_i].as_mut().unwrap();
@@ -3234,7 +4101,6 @@ impl PipelineBatchEngine {
                         self.finish_sampled_group(&mut slots, &[s_prev], &prefill_logits[..np_prev])?;
                         if slots[s_prev].is_some() {
                             self.seed_mtp_after_prefill(&mut slots, s_prev, sp_prev, m_prev, true)?;
-                            self.draft_mtp_for_slots(&mut slots, &[s_prev])?;
                         }
                         self.rt.stage_handoff_gpu0_to_gpu1(self.stages[0].arena.d_h4, self.stages[1].arena.d_h4, items[k].1.len() * hc * h)?;
                     }
@@ -3257,27 +4123,55 @@ impl PipelineBatchEngine {
                     self.finish_sampled_group(&mut slots, &[s_last], &prefill_logits[..np_last])?;
                     if slots[s_last].is_some() {
                         self.seed_mtp_after_prefill(&mut slots, s_last, sp_last, m_last, true)?;
-                        self.draft_mtp_for_slots(&mut slots, &[s_last])?;
+                    }
+                    // ONE Batched MTP Draft across all newly-admitted slots (4x faster than serial B=1 drafts!)
+                    let alive_new: Vec<usize> = items.iter().map(|it| it.0).filter(|&s| slots[s].is_some()).collect();
+                    if !alive_new.is_empty() {
+                        let single_now = slots.iter().filter(|s| s.is_some()).count() == 1;
+                        self.draft_mtp_for_slots(&mut slots, &alive_new, single_now)?;
                     }
                 } else if !did_shared_prefix {
-                let (rem_toks, is_mega) = {
+                let (rem_toks, is_mega, next_early_stop) = {
                     let sl = slots[sid].as_ref().unwrap();
-                    (sl.prompt_tokens.len().saturating_sub(sl.prefill_offset), sl.is_mega_exclusive)
+                    let off = sl.prefill_offset;
+                    let stop = match (sl.early_sys_end.filter(|&p| p > off), sl.early_user_end.filter(|&p| p > off)) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    (sl.prompt_tokens.len().saturating_sub(off), sl.is_mega_exclusive, stop)
                 };
-                // v11.0 Adaptive 2-Stage Micro-Batched Pipeline Prefill:
+                let cur_off = slots[sid].as_ref().unwrap().prefill_offset;
+                let target_end = next_early_stop.unwrap_or_else(|| slots[sid].as_ref().unwrap().prompt_tokens.len());
+                let seg_rem = target_end.saturating_sub(cur_off);
+                // Adaptive 2-Stage Micro-Batched Pipeline Prefill:
                 //   - rem >= 3072: 1024-tok micro-chunks (max BM=64 HMMA MoE reuse + 80-89% dual-GPU overlap!)
                 //   - rem 1024..3071: 512-tok micro-chunks (turns 1K/2K serial prefills into 2x-pipelined!)
                 //   - rem 512..1023:  256-tok micro-chunks (eliminates GPU 1 idle bubble on medium prompts!)
-                let micro_chunk = if rem_toks >= 3072 {
+                //   - Long cached prefix (cur_off >= 4096) with short delta (seg_rem <= 128, e.g. 32K Turn-2 m=65):
+                //     NEVER split -> scans 32K+ QSA KV cache ONCE instead of 2x/6x!
+                //   - Short/medium prefix (cur_off < 4096) with seg_rem 24..511: split into 2 overlapped halves;
+                //     for seg_rem <= 20 (e.g. Agent 2.5K m=19), single-pass 1-launch CUDA Graph avoids 2x dense reads & 3-stage base tax!
+                let pf_split_min: usize = std::env::var("QD_PF_SPLIT_MIN").ok().and_then(|s| s.parse().ok()).unwrap_or(13);
+                let micro_chunk = if seg_rem >= 3072 {
                     BATCH_PREFILL_CHUNK
-                } else if rem_toks >= 1024 {
+                } else if seg_rem >= 1024 {
                     512usize.min(BATCH_PREFILL_CHUNK)
-                } else if rem_toks >= 512 {
+                } else if seg_rem >= 512 {
                     256usize.min(BATCH_PREFILL_CHUNK)
+                } else if cur_off >= 4096 && seg_rem <= 128 {
+                    BATCH_PREFILL_CHUNK
+                } else if seg_rem >= pf_split_min && seg_rem <= 24 && next_early_stop.is_none() {
+                    // Asymmetric 26/22-layer pipeline balance (e.g. m=16 -> 10+6 so S1(10) overlaps S0(6) 99.4%!)
+                    ((seg_rem * 62 + 50) / 100).clamp(6, 12)
+                } else if seg_rem > 24 && next_early_stop.is_none() {
+                    ((seg_rem + 1) / 2).max(6)
                 } else {
                     BATCH_PREFILL_CHUNK
                 };
-                if ngpu >= 2 && rem_toks > micro_chunk {
+                let _ = rem_toks;
+                if ngpu >= 2 && seg_rem > micro_chunk {
                     // Cap non-mega bursts to 8 micro-chunks when idle (0 drain/reprime bubble on 4K/8K!)
                     // or 2 micro-chunks when other users are actively decoding (smooth TTFT/ITL!).
                     let max_chunks = if is_mega {
@@ -3291,8 +4185,8 @@ impl PipelineBatchEngine {
                     {
                         let sl = slots[sid].as_mut().unwrap();
                         let base_cv = sl.params.control_vector_scale.unwrap_or_else(|| self.control_vector_scale());
-                        while sl.prefill_offset < sl.prompt_tokens.len() && chunks.len() < max_chunks {
-                            let end = (sl.prefill_offset + micro_chunk).min(sl.prompt_tokens.len());
+                        while sl.prefill_offset < target_end && chunks.len() < max_chunks {
+                            let end = (sl.prefill_offset + micro_chunk).min(target_end);
                             let toks = sl.prompt_tokens[sl.prefill_offset..end].to_vec();
                             let sp = sl.prefill_offset;
                             for &t in &toks { sl.shield.observe_token(t); sl.all_tokens.push(t); }
@@ -3322,6 +4216,10 @@ impl PipelineBatchEngine {
                     }
 
                     // Overlapped Steady-State Loop: Stage 0 (Chunk k on GPU 0) || Stage 1 (Chunk k-1 on GPU 1)!
+                    // First-Token-First Optimization: on 2-chunk short deltas (e.g. Agent 2.5K 10+9), stash Chunk 0's
+                    // Stage-1 d_h4 purely on GPU (0.01ms async D2D into rows [128..], ZERO CPU sync!) and defer MTP until AFTER Token #1!
+                    let defer_c0_mtp = chunks.len() == 2 && chunks[1].2 && chunks[0].0.len() <= 32;
+                    let mut stashed_c0_rows: usize = 0;
                     for k in 1..chunks.len() {
                         let (ref toks_s0, sp_s0, _, cv_s0, ref mr_s0) = chunks[k];
                         let (ref toks_s1, sp_s1, _, cv_s1, ref mr_s1) = chunks[k - 1];
@@ -3352,7 +4250,16 @@ impl PipelineBatchEngine {
                         let (hh1, cm1) = r1?;
                         total_hot += hh0 + hh1;
                         total_cold += cm0 + cm1;
-                        self.seed_mtp_after_prefill(&mut slots, sid, sp_s1, toks_s1.len(), false)?;
+                        if defer_c0_mtp && k == 1 {
+                            let g1 = self.stages[1].gpu_slot;
+                            let d_h4 = self.stages[1].arena.d_h4;
+                            let c0_bytes = toks_s1.len() * hc * h * 4;
+                            let c0_stash = unsafe { d_h4.add(128 * hc * h) };
+                            self.rt.memcpy_d2d(g1, c0_stash as *mut c_void, d_h4 as *const c_void, c0_bytes)?;
+                            stashed_c0_rows = toks_s1.len();
+                        } else {
+                            self.seed_mtp_after_prefill(&mut slots, sid, sp_s1, toks_s1.len(), false)?;
+                        }
                         self.rt.stage_handoff_gpu0_to_gpu1(self.stages[0].arena.d_h4, self.stages[1].arena.d_h4, toks_s0.len() * hc * h)?;
                     }
                     {
@@ -3375,16 +4282,53 @@ impl PipelineBatchEngine {
                     if is_last {
                         self.finish_sampled_group(&mut slots, &[sid], &prefill_logits[..np])?;
                         if slots[sid].is_some() {
+                            if stashed_c0_rows > 0 {
+                                // Preserve Chunk 1's d_h4 in rows [64..], copy GPU-stashed Chunk 0 from [128..], seed Chunk 0, restore Chunk 1!
+                                let g1 = self.stages[1].gpu_slot;
+                                let d_h4 = self.stages[1].arena.d_h4;
+                                let hc_dim = hc * h;
+                                let c0_bytes = stashed_c0_rows * hc_dim * 4;
+                                let c1_bytes = toks_last.len() * hc_dim * 4;
+                                let c1_stash = unsafe { d_h4.add(64 * hc_dim) };
+                                let c0_stash = unsafe { d_h4.add(128 * hc_dim) };
+                                self.rt.memcpy_d2d(g1, c1_stash as *mut c_void, d_h4 as *const c_void, c1_bytes)?;
+                                self.rt.memcpy_d2d(g1, d_h4 as *mut c_void, c0_stash as *const c_void, c0_bytes)?;
+                                self.seed_mtp_after_prefill(&mut slots, sid, chunks[0].1, chunks[0].0.len(), false)?;
+                                self.rt.memcpy_d2d(g1, d_h4 as *mut c_void, c1_stash as *const c_void, c1_bytes)?;
+                            }
                             self.seed_mtp_after_prefill(&mut slots, sid, sp_last, toks_last.len(), true)?;
-                            self.draft_mtp_for_slots(&mut slots, &[sid])?;
+                            let single_now = slots.iter().filter(|s| s.is_some()).count() == 1;
+                            self.draft_mtp_for_slots(&mut slots, &[sid], single_now)?;
                         }
                     } else {
                         self.seed_mtp_after_prefill(&mut slots, sid, sp_last, toks_last.len(), false)?;
+                        // Early-Boundary Host-RAM Snapshot (system+#Tools / prompt user-end before <think>)!
+                        if let Some(early_stop) = next_early_stop {
+                            let reached = slots[sid].as_ref().map(|sl| sl.prefill_offset == early_stop).unwrap_or(false);
+                            if reached {
+                                let (toks_snap, ns_snap, save_mtp) = {
+                                    let sl = slots[sid].as_mut().unwrap();
+                                    if sl.early_sys_end == Some(early_stop) { sl.early_sys_end = None; }
+                                    if sl.early_user_end == Some(early_stop) { sl.early_user_end = None; }
+                                    let can_mtp = self.mtp.as_ref().map(|m| sid < m.max_slots && early_stop <= m.max_ctx).unwrap_or(false)
+                                        && (sl.cached_prefix_tokens == 0 || sl.mtp_park_restored);
+                                    (sl.prompt_tokens[..early_stop].to_vec(), sl.cache_ns, can_mtp)
+                                };
+                                if save_mtp && !self.d_mtp_anchors.is_null() {
+                                    let last_st = &self.stages[self.stages.len() - 1];
+                                    let hc_dim = hc * h;
+                                    let src = unsafe { last_st.arena.d_h4.add((toks_last.len() - 1) * hc_dim) };
+                                    let dst = unsafe { self.d_mtp_anchors.add(sid * hc_dim) };
+                                    let _ = self.rt.memcpy_d2d(last_st.gpu_slot, dst as *mut c_void, src as *const c_void, hc_dim * 4);
+                                }
+                                let _ = self.park_slot(sid, &toks_snap, ns_snap, save_mtp);
+                            }
+                        }
                     }
                 } else {
                     let (chunk_toks, start_pos, is_last, eff_cv, chunk_mr) = {
                         let sl = slots[sid].as_mut().unwrap();
-                        let end = (sl.prefill_offset + BATCH_PREFILL_CHUNK).min(sl.prompt_tokens.len());
+                        let end = (sl.prefill_offset + BATCH_PREFILL_CHUNK).min(target_end);
                         let toks = sl.prompt_tokens[sl.prefill_offset..end].to_vec();
                         let sp = sl.prefill_offset;
                         for &t in &toks { sl.shield.observe_token(t); sl.all_tokens.push(t); }
@@ -3400,6 +4344,7 @@ impl PipelineBatchEngine {
                     let mut cur_img = slots[sid].as_ref().unwrap().img_embed_cursor;
                     self.upload_embeddings_stage0_vision(&chunk_toks, slots[sid].as_ref().unwrap().image_embeds.as_deref(), &mut cur_img)?;
                     slots[sid].as_mut().unwrap().img_embed_cursor = cur_img;
+                    let t_pf_one = Instant::now();
                     if ngpu == 1 {
                         let (hh, cm) = Self::run_stage_prefill_chunk(
                             &self.rt, &self.cfg, &self.archive, &self.stages[0],
@@ -3422,23 +4367,65 @@ impl PipelineBatchEngine {
                         total_hot += hh0 + hh1;
                         total_cold += cm0 + cm1;
                     }
+                    if prof_b {
+                        eprintln!("[QD_PF1] sid={} m={} sp={} is_last={} ms={:.2}", sid, m, start_pos, is_last, t_pf_one.elapsed().as_secs_f64() * 1000.0);
+                    }
                     // First-Token-First: emit Token #1 to SSE client BEFORE seeding MTP KV & drafting!
                     if is_last {
                         self.finish_sampled_group(&mut slots, &[sid], &prefill_logits[..np])?;
                         if slots[sid].is_some() {
                             self.seed_mtp_after_prefill(&mut slots, sid, start_pos, m, true)?;
-                            self.draft_mtp_for_slots(&mut slots, &[sid])?;
+                            let single_now = slots.iter().filter(|s| s.is_some()).count() == 1;
+                            self.draft_mtp_for_slots(&mut slots, &[sid], single_now)?;
                         }
                     } else {
                         self.seed_mtp_after_prefill(&mut slots, sid, start_pos, m, false)?;
+                        if let Some(early_stop) = next_early_stop {
+                            let reached = slots[sid].as_ref().map(|sl| sl.prefill_offset == early_stop).unwrap_or(false);
+                            if reached {
+                                let (toks_snap, ns_snap, save_mtp) = {
+                                    let sl = slots[sid].as_mut().unwrap();
+                                    if sl.early_sys_end == Some(early_stop) { sl.early_sys_end = None; }
+                                    if sl.early_user_end == Some(early_stop) { sl.early_user_end = None; }
+                                    let can_mtp = self.mtp.as_ref().map(|mt| sid < mt.max_slots && early_stop <= mt.max_ctx).unwrap_or(false)
+                                        && (sl.cached_prefix_tokens == 0 || sl.mtp_park_restored);
+                                    (sl.prompt_tokens[..early_stop].to_vec(), sl.cache_ns, can_mtp)
+                                };
+                                if save_mtp && !self.d_mtp_anchors.is_null() {
+                                    let last_st = &self.stages[self.stages.len() - 1];
+                                    let hc_dim = hc * h;
+                                    let src = unsafe { last_st.arena.d_h4.add((m - 1) * hc_dim) };
+                                    let dst = unsafe { self.d_mtp_anchors.add(sid * hc_dim) };
+                                    let _ = self.rt.memcpy_d2d(last_st.gpu_slot, dst as *mut c_void, src as *const c_void, hc_dim * 4);
+                                }
+                                let _ = self.park_slot(sid, &toks_snap, ns_snap, save_mtp);
+                            }
+                        }
                     }
                 }
                 }
             }
 
             // 5. TRUE 2-GROUP CONCURRENT DUAL-V100 PIPELINED SPECULATIVE DECODE TICK!
-            let group_a: Vec<usize> = (0..half).filter(|&i| slots[i].as_ref().map(|s| s.is_decoding()).unwrap_or(false)).collect();
-            let group_b: Vec<usize> = (half..self.max_slots).filter(|&i| slots[i].as_ref().map(|s| s.is_decoding()).unwrap_or(false)).collect();
+            // Dynamically splits even same-half remaining slots (e.g. [0,1] or [2,3]) so C4 tail stays 100% overlapped!
+            let all_dec: Vec<usize> = (0..self.max_slots)
+                .filter(|&i| slots[i].as_ref().map(|s| s.is_decoding()).unwrap_or(false))
+                .collect();
+            let pipe_split = if let Some((ref sids_1, ..)) = staged_on_gpu1 {
+                *sids_1.iter().min().unwrap_or(&half)
+            } else {
+                let has_lo = all_dec.iter().any(|&i| i < half);
+                let has_hi = all_dec.iter().any(|&i| i >= half);
+                if has_lo && has_hi {
+                    half
+                } else if all_dec.len() >= 2 {
+                    all_dec[1]
+                } else {
+                    half
+                }
+            };
+            let group_a: Vec<usize> = all_dec.iter().copied().filter(|&i| i < pipe_split).collect();
+            let group_b: Vec<usize> = all_dec.iter().copied().filter(|&i| i >= pipe_split).collect();
 
             if group_a.is_empty() && group_b.is_empty() && staged_on_gpu1.is_none() {
                 continue;
@@ -3448,17 +4435,18 @@ impl PipelineBatchEngine {
                 // Single-GPU fallback: combine up to 4 active slots into 1 batched speculative window
                 let mut all_dec = group_a;
                 all_dec.extend(group_b);
+                let single_eng = all_dec.len() == 1 && slots.iter().filter(|s| s.is_some()).count() == 1;
                 for chunk in all_dec.chunks(MAX_GROUP_SIZE) {
-                    let (toks, poss, dels, spec_s, cv) = self.prepare_decode_inputs_spec(&slots, chunk);
+                    let (toks, poss, dels, spec_s, spm, cv) = self.prepare_decode_inputs_spec(&slots, chunk, single_eng, true);
                     let (nc, sm_c) = build_sample_meta(chunk, &poss, spec_s, &slots);
                     self.upload_embeddings_stage0(&toks)?;
                     let (hh, cm) = Self::run_stage_decode_group(
                         &self.rt, &self.cfg, &self.archive, &mut self.stages[0],
-                        chunk, &poss, &dels, spec_s, cv, sm_c.as_ref(), Some(&mut logits_a[..nc]),
+                        chunk, &poss, &dels, spec_s, spm, cv, sm_c.as_ref(), Some(&mut logits_a[..nc]),
                     )?;
                     total_hot += hh;
                     total_cold += cm;
-                    self.finish_spec_group(&mut slots, chunk, &poss, spec_s, &logits_a[..nc])?;
+                    self.finish_spec_group(&mut slots, chunk, &poss, spec_s, spm, single_eng, &logits_a[..nc])?;
                 }
                 continue;
             }
@@ -3466,28 +4454,29 @@ impl PipelineBatchEngine {
             // 2-GPU TRUE PIPELINED SPECULATIVE EXECUTION:
             // Case 1: BOTH Group A and Group B are decoding -> 100% SIMULTANEOUS DUAL-V100 + DUAL-SOCKET OVERLAP!
             if !group_a.is_empty() && !group_b.is_empty() {
+                let same_half_pipe = pipe_split != half;
                 // Prime pipeline if nothing is staged on GPU 1 yet: run Group B through Stage 0 & handoff!
                 if staged_on_gpu1.is_none() {
-                    let (toks_b, pos_b, del_b, spec_b, cv_b) = self.prepare_decode_inputs_spec(&slots, &group_b);
+                    let (toks_b, pos_b, del_b, spec_b, spm_b, cv_b) = self.prepare_decode_inputs_spec(&slots, &group_b, false, !same_half_pipe);
                     self.upload_embeddings_stage0(&toks_b)?;
                     let (hh, cm) = Self::run_stage_decode_group(
                         &self.rt, &self.cfg, &self.archive, &mut self.stages[0],
-                        &group_b, &pos_b, &del_b, spec_b, cv_b, None, None,
+                        &group_b, &pos_b, &del_b, spec_b, spm_b, cv_b, None, None,
                     )?;
                     total_hot += hh;
                     total_cold += cm;
                     self.rt.stage_handoff_gpu0_to_gpu1(self.stages[0].arena.d_h4, self.stages[1].arena.d_h4, group_b.len() * spec_b * hc * h)?;
-                    staged_on_gpu1 = Some((group_b.clone(), pos_b, del_b, spec_b, cv_b));
+                    staged_on_gpu1 = Some((group_b.clone(), pos_b, del_b, spec_b, spm_b, cv_b));
                 }
 
                 // Half-Tick 1 (ZERO-BUBBLE OVERLAP!):
-                //   Thread 0 (GPU 0): Group A Stage 0 (L0..24 in 1 CUDA Graph!)
-                //   Thread 1 (GPU 1): Group B Stage 1 (L25..47 + LMH + GPU Gumbel in 1 CUDA Graph!) + Verify + Stage-1 GDN Rollback + Batched MTP Draft!
-                let (toks_a, pos_a, del_a, spec_a, cv_a) = self.prepare_decode_inputs_spec(&slots, &group_a);
+                //   Thread 0 (GPU 0): Group A Stage 0 (L0..25 in 1 CUDA Graph!)
+                //   Thread 1 (GPU 1): Group B Stage 1 (L26..47 + LMH + GPU Gumbel in 1 CUDA Graph!) + Verify + Stage-1 GDN Rollback + Batched MTP Draft!
+                let (toks_a, pos_a, del_a, spec_a, spm_a, cv_a) = self.prepare_decode_inputs_spec(&slots, &group_a, false, !same_half_pipe);
                 self.upload_embeddings_stage0(&toks_a)?;
-                let (sids_1, pos_1, del_1, spec_1, cv_1) = staged_on_gpu1.take().unwrap();
+                let (sids_1, pos_1, del_1, spec_1, spm_1, cv_1) = staged_on_gpu1.take().unwrap();
                 let (n1, sm_1) = build_sample_meta(&sids_1, &pos_1, spec_1, &slots);
-                debug_assert!(sids_1.iter().all(|&s| s >= half));
+                debug_assert!(sids_1.iter().all(|&s| s >= pipe_split));
 
                 let rt_ref = &self.rt;
                 let cfg_ref = &self.cfg;
@@ -3504,27 +4493,27 @@ impl PipelineBatchEngine {
                 let (s0_sl, s1_sl) = self.stages.split_at_mut(1);
                 let st0 = &mut s0_sl[0];
                 let st1 = &mut s1_sl[0];
-                let (_, slots_b) = slots.split_at_mut(half);
+                let (_, slots_b) = slots.split_at_mut(pipe_split);
                 let lb_slice = &mut logits_b[..n1];
 
                 let s1_len = sids_1.len();
                 let (res0, res1) = std::thread::scope(|sc| {
                     let t1 = sc.spawn(move || -> Result<((u64, u64), Vec<(usize, usize)>, Vec<(usize, Vec<u32>, u64, bool)>, f64, f64)> {
                         let ts1 = Instant::now();
-                        let hc1 = Self::run_stage_decode_group(rt_ref, cfg_ref, arch_ref, st1, &sids_1, &pos_1, &del_1, spec_1, cv_1, sm_1.as_ref(), Some(lb_slice))?;
+                        let hc1 = Self::run_stage_decode_group(rt_ref, cfg_ref, arch_ref, st1, &sids_1, &pos_1, &del_1, spec_1, spm_1, cv_1, sm_1.as_ref(), Some(lb_slice))?;
                         let dt1 = ts1.elapsed().as_secs_f64() * 1000.0;
                         let tsf = Instant::now();
                         let (rb0, park) = Self::finish_spec_group_on_stage1(
                             rt_ref, cfg_ref, arch_ref, tok_ref, emb_name_ref,
                             st1, mtp_ref, d_mtp_anc_addr as *mut f32, d_mtp_bin_addr as *mut f32,
-                            batch_spec_k, mtp_min_p, slot_lim, max_seq,
-                            slots_b, half, &sids_1, &pos_1, spec_1, lb_slice,
+                            batch_spec_k, mtp_min_p, slot_lim, max_seq, half, false,
+                            slots_b, pipe_split, &sids_1, &pos_1, spec_1, spm_1, lb_slice,
                         )?;
                         let dtf = tsf.elapsed().as_secs_f64() * 1000.0;
                         Ok((hc1, rb0, park, dt1, dtf))
                     });
                     let ts0 = Instant::now();
-                    let r0 = Self::run_stage_decode_group(rt_ref, cfg_ref, arch_ref, st0, &group_a, &pos_a, &del_a, spec_a, cv_a, None, None);
+                    let r0 = Self::run_stage_decode_group(rt_ref, cfg_ref, arch_ref, st0, &group_a, &pos_a, &del_a, spec_a, spm_a, cv_a, None, None);
                     let dt0 = ts0.elapsed().as_secs_f64() * 1000.0;
                     ((r0, dt0), t1.join().unwrap())
                 });
@@ -3539,7 +4528,7 @@ impl PipelineBatchEngine {
 
                 // Apply Group B's Stage-0 GDN rollbacks on GPU 0 (async FP16->FP32 unpack) BEFORE Half-Tick 2!
                 for (sid, acc_step) in rb_st0_b {
-                    Self::rollback_stage_gdn_snapshot(&self.rt, &self.cfg, &self.stages[0], sid, acc_step)?;
+                    Self::rollback_stage_gdn_snapshot(&self.rt, &self.cfg, &self.stages[0], sid, acc_step, spm_1, half)?;
                 }
                 for (sid, toks, ns, park_mtp) in park_b {
                     let _ = self.park_slot(sid, &toks, ns, park_mtp);
@@ -3547,18 +4536,18 @@ impl PipelineBatchEngine {
 
                 // Single Handoff: Group A h4 (GPU 0 -> GPU 1)
                 self.rt.stage_handoff_gpu0_to_gpu1(self.stages[0].arena.d_h4, self.stages[1].arena.d_h4, group_a.len() * spec_a * hc * h)?;
-                staged_on_gpu1 = Some((group_a.clone(), pos_a, del_a, spec_a, cv_a));
+                staged_on_gpu1 = Some((group_a.clone(), pos_a, del_a, spec_a, spm_a, cv_a));
 
                 // Half-Tick 2 (ZERO-BUBBLE OVERLAP!):
-                //   Thread 0 (GPU 0): Group B2 Stage 0 (L0..24 in 1 CUDA Graph!)
-                //   Thread 1 (GPU 1): Group A Stage 1 (L25..47 + LMH + GPU Gumbel in 1 CUDA Graph!) + Verify + Stage-1 GDN Rollback + Batched MTP Draft!
-                let group_b2: Vec<usize> = (half..self.max_slots).filter(|&i| slots[i].as_ref().map(|s| s.is_decoding()).unwrap_or(false)).collect();
-                let (sids_a1, pos_a1, del_a1, spec_a1, cv_a1) = staged_on_gpu1.take().unwrap();
+                //   Thread 0 (GPU 0): Group B2 Stage 0 (L0..25 in 1 CUDA Graph!)
+                //   Thread 1 (GPU 1): Group A Stage 1 (L26..47 + LMH + GPU Gumbel in 1 CUDA Graph!) + Verify + Stage-1 GDN Rollback + Batched MTP Draft!
+                let group_b2: Vec<usize> = (pipe_split..self.max_slots).filter(|&i| slots[i].as_ref().map(|s| s.is_decoding()).unwrap_or(false)).collect();
+                let (sids_a1, pos_a1, del_a1, spec_a1, spm_a1, cv_a1) = staged_on_gpu1.take().unwrap();
                 let (na, sm_a1) = build_sample_meta(&sids_a1, &pos_a1, spec_a1, &slots);
-                debug_assert!(sids_a1.iter().all(|&s| s < half));
+                debug_assert!(sids_a1.iter().all(|&s| s < pipe_split));
 
                 if !group_b2.is_empty() {
-                    let (toks_b2, pos_b2, del_b2, spec_b2, cv_b2) = self.prepare_decode_inputs_spec(&slots, &group_b2);
+                    let (toks_b2, pos_b2, del_b2, spec_b2, spm_b2, cv_b2) = self.prepare_decode_inputs_spec(&slots, &group_b2, false, !same_half_pipe);
                     self.upload_embeddings_stage0(&toks_b2)?;
                     let rt_ref = &self.rt;
                     let cfg_ref = &self.cfg;
@@ -3575,21 +4564,21 @@ impl PipelineBatchEngine {
                     let (s0_sl, s1_sl) = self.stages.split_at_mut(1);
                     let st0 = &mut s0_sl[0];
                     let st1 = &mut s1_sl[0];
-                    let (slots_a, _) = slots.split_at_mut(half);
+                    let (slots_a, _) = slots.split_at_mut(pipe_split);
                     let la_slice = &mut logits_a[..na];
 
                     let (res0, res1) = std::thread::scope(|sc| {
                         let t1 = sc.spawn(move || -> Result<((u64, u64), Vec<(usize, usize)>, Vec<(usize, Vec<u32>, u64, bool)>)> {
-                            let hc1 = Self::run_stage_decode_group(rt_ref, cfg_ref, arch_ref, st1, &sids_a1, &pos_a1, &del_a1, spec_a1, cv_a1, sm_a1.as_ref(), Some(la_slice))?;
+                            let hc1 = Self::run_stage_decode_group(rt_ref, cfg_ref, arch_ref, st1, &sids_a1, &pos_a1, &del_a1, spec_a1, spm_a1, cv_a1, sm_a1.as_ref(), Some(la_slice))?;
                             let (rb0, park) = Self::finish_spec_group_on_stage1(
                                 rt_ref, cfg_ref, arch_ref, tok_ref, emb_name_ref,
                                 st1, mtp_ref, d_mtp_anc_addr as *mut f32, d_mtp_bin_addr as *mut f32,
-                                batch_spec_k, mtp_min_p, slot_lim, max_seq,
-                                slots_a, 0, &sids_a1, &pos_a1, spec_a1, la_slice,
+                                batch_spec_k, mtp_min_p, slot_lim, max_seq, half, false,
+                                slots_a, 0, &sids_a1, &pos_a1, spec_a1, spm_a1, la_slice,
                             )?;
                             Ok((hc1, rb0, park))
                         });
-                        let r0 = Self::run_stage_decode_group(rt_ref, cfg_ref, arch_ref, st0, &group_b2, &pos_b2, &del_b2, spec_b2, cv_b2, None, None);
+                        let r0 = Self::run_stage_decode_group(rt_ref, cfg_ref, arch_ref, st0, &group_b2, &pos_b2, &del_b2, spec_b2, spm_b2, cv_b2, None, None);
                         (r0, t1.join().unwrap())
                     });
                     let (hh0, cm0) = res0?;
@@ -3598,55 +4587,149 @@ impl PipelineBatchEngine {
                     total_cold += cm0 + cm1;
 
                     for (sid, acc_step) in rb_st0_a {
-                        Self::rollback_stage_gdn_snapshot(&self.rt, &self.cfg, &self.stages[0], sid, acc_step)?;
+                        Self::rollback_stage_gdn_snapshot(&self.rt, &self.cfg, &self.stages[0], sid, acc_step, spm_a1, half)?;
                     }
                     for (sid, toks, ns, park_mtp) in park_a {
                         let _ = self.park_slot(sid, &toks, ns, park_mtp);
                     }
 
                     self.rt.stage_handoff_gpu0_to_gpu1(self.stages[0].arena.d_h4, self.stages[1].arena.d_h4, group_b2.len() * spec_b2 * hc * h)?;
-                    staged_on_gpu1 = Some((group_b2, pos_b2, del_b2, spec_b2, cv_b2));
+                    staged_on_gpu1 = Some((group_b2, pos_b2, del_b2, spec_b2, spm_b2, cv_b2));
                 } else {
                     let (hh1, cm1) = Self::run_stage_decode_group(
                         &self.rt, &self.cfg, &self.archive, &mut self.stages[1],
-                        &sids_a1, &pos_a1, &del_a1, spec_a1, cv_a1, sm_a1.as_ref(), Some(&mut logits_a[..na]),
+                        &sids_a1, &pos_a1, &del_a1, spec_a1, spm_a1, cv_a1, sm_a1.as_ref(), Some(&mut logits_a[..na]),
                     )?;
                     total_hot += hh1;
                     total_cold += cm1;
-                    self.finish_spec_group(&mut slots, &sids_a1, &pos_a1, spec_a1, &logits_a[..na])?;
+                    let single_now = slots.iter().filter(|s| s.is_some()).count() == 1;
+                    self.finish_spec_group(&mut slots, &sids_a1, &pos_a1, spec_a1, spm_a1, single_now, &logits_a[..na])?;
                 }
             } else {
                 // Case 2: Drain any leftover staged batch first, THEN re-query active slots cleanly!
-                if let Some((sids_1, pos_1, del_1, spec_1, cv_1)) = staged_on_gpu1.take() {
+                if let Some((sids_1, pos_1, del_1, spec_1, spm_1, cv_1)) = staged_on_gpu1.take() {
                     let (n1, sm_1) = build_sample_meta(&sids_1, &pos_1, spec_1, &slots);
                     let (hh1, cm1) = Self::run_stage_decode_group(
                         &self.rt, &self.cfg, &self.archive, &mut self.stages[1],
-                        &sids_1, &pos_1, &del_1, spec_1, cv_1, sm_1.as_ref(), Some(&mut logits_b[..n1]),
+                        &sids_1, &pos_1, &del_1, spec_1, spm_1, cv_1, sm_1.as_ref(), Some(&mut logits_b[..n1]),
                     )?;
                     total_hot += hh1;
                     total_cold += cm1;
-                    self.finish_spec_group(&mut slots, &sids_1, &pos_1, spec_1, &logits_b[..n1])?;
+                    let single_now = slots.iter().filter(|s| s.is_some()).count() == 1;
+                    self.finish_spec_group(&mut slots, &sids_1, &pos_1, spec_1, spm_1, single_now, &logits_b[..n1])?;
                 }
                 let active: Vec<usize> = (0..self.max_slots)
                     .filter(|&i| slots[i].as_ref().map(|s| s.is_decoding()).unwrap_or(false))
                     .take(MAX_GROUP_SIZE)
                     .collect();
                 if !active.is_empty() {
-                    let (toks, poss, dels, spec_s, cv) = self.prepare_decode_inputs_spec(&slots, &active);
+                    let single_eng = active.len() == 1 && slots.iter().filter(|s| s.is_some()).count() == 1;
+                    let c1_sid = active[0];
+                    let use_tree_c1 = single_eng
+                        && self.stages.iter().all(|s| s.all_layers_resident)
+                        && std::env::var("QD_BATCH_TREE").map(|v| v != "0").unwrap_or(true)
+                        && slots[c1_sid].as_ref().map(|sl| {
+                            let base = sl.params.control_vector_scale.unwrap_or_else(|| if self.cv_cfg.enabled { self.control_vector_scale() } else { 0.0 });
+                            let eff = if self.cv_cfg.auto_shield { sl.shield.effective_scale(base) } else { base };
+                            eff == 0.0
+                                && sl.mrope_pos_delta == 0
+                                && sl.draft_tree.as_ref().map(|t| t.tokens.len() >= 2).unwrap_or(false)
+                        }).unwrap_or(false);
+
+                    if use_tree_c1 {
+                        let tree = slots[c1_sid].as_mut().unwrap().draft_tree.take().unwrap();
+                        let start_pos = slots[c1_sid].as_ref().unwrap().seq_len;
+                        let n_b = tree.tokens.len();
+                        let mut tm = QdTreeMeta {
+                            parents: tree.parents,
+                            anc_masks: tree.anc_masks,
+                            kv_slots: [0; 12],
+                            rope_pos: [0; 12],
+                            tree_base: start_pos as i32,
+                            tree_len: n_b as i32,
+                            r_src: [-1; 2],
+                            r_dst: [0; 2],
+                        };
+                        for i in 0..n_b {
+                            tm.kv_slots[i] = (start_pos + i) as i32;
+                            tm.rope_pos[i] = (start_pos + tree.depths[i] as usize) as i32;
+                        }
+                        let (na, sm_a) = {
+                            let sl = slots[c1_sid].as_ref().unwrap();
+                            let can_gpu_s = gpu_sample_on && (sl.params.temperature <= 0.0 || (sl.params.temperature <= 1.5 && sl.params.top_k <= 64));
+                            if sl.params.temperature <= 0.0 && !gpu_sample_on {
+                                (n_b, None)
+                            } else if can_gpu_s {
+                                let mut sm = QdSampleMeta::default();
+                                let inv_t = if sl.params.temperature <= 1e-4 { 0.0 } else { 1.0 / sl.params.temperature };
+                                for i in 0..n_b {
+                                    sm.inv_temp[i] = inv_t;
+                                    sm.top_p[i] = sl.params.top_p;
+                                    sm.top_k[i] = sl.params.top_k as i32;
+                                    sm.seed[i] = sl.params.seed;
+                                    sm.abs_pos[i] = (start_pos + 1 + tree.depths[i] as usize) as u64;
+                                }
+                                (n_b, Some(sm))
+                            } else {
+                                (n_b * v_sz, None)
+                            }
+                        };
+                        let prev_gen = slots[c1_sid].as_ref().map(|s| s.generated).unwrap_or(0);
+                        let tc0 = Instant::now();
+                        self.upload_embeddings_stage0(&tree.tokens)?;
+                        let (hh0, cm0) = Self::run_stage_decode_tree(
+                            &self.rt, &self.cfg, &mut self.stages[0], c1_sid, &tm, None, None,
+                        )?;
+                        self.rt.stage_handoff_gpu0_to_gpu1(self.stages[0].arena.d_h4, self.stages[1].arena.d_h4, n_b * hc * h)?;
+                        let dt0 = tc0.elapsed().as_secs_f64() * 1000.0;
+                        let tc1 = Instant::now();
+                        let (hh1, cm1) = Self::run_stage_decode_tree(
+                            &self.rt, &self.cfg, &mut self.stages[1], c1_sid, &tm, sm_a.as_ref(), Some(&mut logits_a[..na]),
+                        )?;
+                        let dt1 = tc1.elapsed().as_secs_f64() * 1000.0;
+                        total_hot += hh0 + hh1;
+                        total_cold += cm0 + cm1;
+                        let tcf = Instant::now();
+                        self.finish_tree_c1(&mut slots, c1_sid, start_pos, &tree, &logits_a[..na])?;
+                        let dtf = tcf.elapsed().as_secs_f64() * 1000.0;
+                        if prof_b {
+                            let new_gen = slots[c1_sid].as_ref().map(|s| s.generated).unwrap_or(prev_gen + 1);
+                            let emitted = new_gen.saturating_sub(prev_gen);
+                            let next_n = slots[c1_sid].as_ref().and_then(|s| s.draft_tree.as_ref().map(|t| t.tokens.len())).unwrap_or(1);
+                            eprintln!("[QD_C1TREE] N={} emit={} nextN={} st0={:.2}ms st1={:.2}ms fin+mtp={:.2}ms tot={:.2}ms", n_b, emitted, next_n, dt0, dt1, dtf, dt0 + dt1 + dtf);
+                        }
+                    } else {
+                    let (toks, poss, dels, spec_s, spm, cv) = self.prepare_decode_inputs_spec(&slots, &active, single_eng, true);
                     let (na, sm_a) = build_sample_meta(&active, &poss, spec_s, &slots);
+                    let was_bypass = slots[active[0]].as_ref().map(|s| s.mtp_skipped_last_step).unwrap_or(false);
+                    let prev_gen = slots[active[0]].as_ref().map(|s| s.generated).unwrap_or(0);
+                    let tc0 = Instant::now();
                     self.upload_embeddings_stage0(&toks)?;
                     let (hh0, cm0) = Self::run_stage_decode_group(
                         &self.rt, &self.cfg, &self.archive, &mut self.stages[0],
-                        &active, &poss, &dels, spec_s, cv, None, None,
+                        &active, &poss, &dels, spec_s, spm, cv, None, None,
                     )?;
                     self.rt.stage_handoff_gpu0_to_gpu1(self.stages[0].arena.d_h4, self.stages[1].arena.d_h4, active.len() * spec_s * hc * h)?;
+                    let dt0 = tc0.elapsed().as_secs_f64() * 1000.0;
+                    let tc1 = Instant::now();
                     let (hh1, cm1) = Self::run_stage_decode_group(
                         &self.rt, &self.cfg, &self.archive, &mut self.stages[1],
-                        &active, &poss, &dels, spec_s, cv, sm_a.as_ref(), Some(&mut logits_a[..na]),
+                        &active, &poss, &dels, spec_s, spm, cv, sm_a.as_ref(), Some(&mut logits_a[..na]),
                     )?;
+                    let dt1 = tc1.elapsed().as_secs_f64() * 1000.0;
                     total_hot += hh0 + hh1;
                     total_cold += cm0 + cm1;
-                    self.finish_spec_group(&mut slots, &active, &poss, spec_s, &logits_a[..na])?;
+                    let tcf = Instant::now();
+                    self.finish_spec_group(&mut slots, &active, &poss, spec_s, spm, single_eng, &logits_a[..na])?;
+                    let dtf = tcf.elapsed().as_secs_f64() * 1000.0;
+                    if prof_b {
+                        let new_gen = slots[active[0]].as_ref().map(|s| s.generated).unwrap_or(prev_gen + 1);
+                        let emitted = new_gen.saturating_sub(prev_gen);
+                        let next_s = slots[active[0]].as_ref().map(|s| s.draft_tokens.len() + 1).unwrap_or(1);
+                        let next_byp = slots[active[0]].as_ref().map(|s| s.mtp_skipped_last_step).unwrap_or(false);
+                        eprintln!("[QD_C1PROF] S={} spm={} emit={} byp={}->{} nextS={} st0={:.2}ms st1={:.2}ms fin+mtp={:.2}ms tot={:.2}ms", spec_s, spm, emitted, was_bypass as u8, next_byp as u8, next_s, dt0, dt1, dtf, dt0 + dt1 + dtf);
+                    }
+                    }
                 }
             }
         }
@@ -3654,20 +4737,71 @@ impl PipelineBatchEngine {
         Ok((total_hot, total_cold))
     }
 
-    fn rollback_stage_gdn_snapshot(rt: &CudaRuntime, cfg: &Qwen4ExpConfig, st: &PipelineStage, slot_id: usize, step: usize) -> Result<()> {
+    /// Detect exact early-park boundaries for zero-VRAM Host-RAM prefix reuse:
+    /// 1) `sys_end`: end of initial `<|im_start|>system...<|im_end|>\n` block (shared across ALL Agent/Claude Code sessions!)
+    /// 2) `user_end`: end of last `<|im_end|>\n` BEFORE `<|im_start|>assistant\n<think>\n` (100% cache hit even when clients strip `<think>`!)
+    fn find_early_boundaries(
+        prompt: &[u32],
+        im_start_id: Option<u32>,
+        im_end_id: Option<u32>,
+    ) -> (Option<usize>, Option<usize>) {
+        let (Some(ims), Some(ime)) = (im_start_id, im_end_id) else {
+            return (None, None);
+        };
+        if prompt.len() < 160 || prompt[0] != ims {
+            return (None, None);
+        }
+        let mut sys_end = None;
+        if let Some(first_end) = prompt[2..].iter().position(|&t| t == ime).map(|p| p + 2) {
+            let mut cut = (first_end + 2).min(prompt.len());
+            // Extend across invariant `<|im_start|>user\n` header (3 tokens shared by ALL new Agent sessions!)
+            if cut + 7 < prompt.len() && prompt[cut] == ims {
+                cut += 3;
+            }
+            if cut >= 128 && cut + 4 < prompt.len() {
+                sys_end = Some(cut);
+            }
+        }
+        let mut user_end = None;
+        if let Some(last_end) = prompt.iter().rposition(|&t| t == ime) {
+            let cut = (last_end + 2).min(prompt.len());
+            if cut >= 512 && cut + 2 <= prompt.len() && Some(cut) != sys_end {
+                user_end = Some(cut);
+            }
+        }
+        (sys_end, user_end)
+    }
+
+    fn rollback_stage_gdn_snapshot(
+        rt: &CudaRuntime,
+        cfg: &Qwen4ExpConfig,
+        st: &PipelineStage,
+        slot_id: usize,
+        step: usize,
+        snap_pool_mode: u8,
+        half: usize,
+    ) -> Result<()> {
         if st.gdn_step_conv_snap.is_empty() { return Ok(()); }
         let conv_b = (cfg.ssm_conv_kernel - 1) * 10240 * 4;
         let ssm_elems = cfg.ssm_time_step_rank * cfg.ssm_state_size * cfg.ssm_state_size;
+        let grp = if slot_id < half { 0 } else { 1 };
         for gi in 0..st.gdn_conv_states.len() {
+            let (c_src, s_src) = if snap_pool_mode == 2 && step < st.c1_conv_snap_flat[gi].len() {
+                (st.c1_conv_snap_flat[gi][step] as *const c_void, st.c1_ssm_snap_flat[gi][step] as *const c_void)
+            } else if snap_pool_mode == 1 && step < st.c2_conv_snap_flat[gi][grp].len() {
+                (st.c2_conv_snap_flat[gi][grp][step] as *const c_void, st.c2_ssm_snap_flat[gi][grp][step] as *const c_void)
+            } else {
+                (st.gdn_step_conv_snap[gi][slot_id][step] as *const c_void, st.gdn_step_ssm_snap[gi][slot_id][step] as *const c_void)
+            };
             rt.memcpy_d2d(
                 st.gpu_slot,
                 st.gdn_conv_states[gi][slot_id] as *mut c_void,
-                st.gdn_step_conv_snap[gi][slot_id][step] as *const c_void,
+                c_src,
                 conv_b,
             )?;
             rt.unpack_f16_to_f32_bulk(
                 st.gpu_slot,
-                st.gdn_step_ssm_snap[gi][slot_id][step] as *const c_void,
+                s_src,
                 st.gdn_ssm_states[gi][slot_id],
                 ssm_elems,
             )?;
@@ -3689,9 +4823,8 @@ impl PipelineBatchEngine {
             return Ok(());
         }
         let Some(sl) = slots[sid].as_mut() else { return Ok(()); };
-        // Keep MTP active on multi-turn park-cache hits when MTP KV + anchor were restored!
-        // Skip only if restored without MTP KV or on multimodal vision slots (3D M-RoPE pos_delta != 0).
-        if (sl.cached_prefix_tokens > 0 && !sl.mtp_park_restored) || sl.mrope_pos_delta != 0 {
+        // Keep MTP active on multi-turn park-cache hits (when MTP KV was restored) AND on Vision turns (TVD=0 verified by target!)
+        if sl.cached_prefix_tokens > 0 && !sl.mtp_park_restored {
             sl.mtp_ready = false;
             return Ok(());
         }
@@ -3706,12 +4839,32 @@ impl PipelineBatchEngine {
         let hc_dim = self.cfg.hc_count * h;
         let d_h4 = last_stage.arena.d_h4;
 
-        // Feed tail <= 2048 prompt pairs (or ALL post-cache tokens when MTP KV was restored from park cache -> 0 gap!)
+        // Materialize deferred zero-copy MTP KV restore + boundary row AFTER Token #1 has been streamed!
+        if let Some((mk, mv, manc, restored_len)) = sl.pending_mtp_restore.take() {
+            mtp.import_slot_kv(&self.rt, sid, &mk, &mv)?;
+            let dst = unsafe { self.d_mtp_anchors.add(sid * hc_dim) };
+            self.rt.upload_bytes(last_stage.gpu_slot, dst as *mut c_void, &manc, false)?;
+            if restored_len >= 1 && restored_len < prompt_len {
+                let mut emb_buf = vec![0.0f32; h];
+                Self::lookup_token_embd_static(
+                    &self.archive, &self.cfg, &self.token_embd_name,
+                    sl.prompt_tokens[restored_len], &mut emb_buf,
+                )?;
+                let r_ptr = unsafe { self.d_mtp_anchors.add(sid * hc_dim) };
+                mtp.forward_rows_slot(&self.rt, &self.cfg, sid, r_ptr, &emb_buf, 1, restored_len - 1, false)?;
+            }
+        }
+
+        // Feed full prompt into MTP KV when <= 4096 (ensures early_sys_end snapshots carry 100% intact MTP KV!),
+        // or tail <= 2048 for longer prompts, or ALL post-cache tokens when restored from park cache!
         let keep_start = if sl.mtp_park_restored {
             sl.cached_prefix_tokens
+        } else if prompt_len <= 4096 {
+            0
         } else {
             prompt_len.saturating_sub(2048)
         };
+        let img_pad_id = self.cfg.ple_image_token_id;
         let feed_start = chunk_start.max(keep_start);
         let feed_end = (chunk_start + chunk_len).min(prompt_len.saturating_sub(1));
         if feed_start < feed_end {
@@ -3720,11 +4873,16 @@ impl PipelineBatchEngine {
             while pos < feed_end {
                 let take = (feed_end - pos).min(64);
                 for i in 0..take {
-                    Self::lookup_token_embd_static(
-                        &self.archive, &self.cfg, &self.token_embd_name,
-                        sl.prompt_tokens[pos + 1 + i],
-                        &mut emb_buf[i * h..(i + 1) * h],
-                    )?;
+                    let next_tok = sl.prompt_tokens[pos + 1 + i];
+                    if next_tok == img_pad_id {
+                        emb_buf[i * h..(i + 1) * h].fill(0.0);
+                    } else {
+                        Self::lookup_token_embd_static(
+                            &self.archive, &self.cfg, &self.token_embd_name,
+                            next_tok,
+                            &mut emb_buf[i * h..(i + 1) * h],
+                        )?;
+                    }
                 }
                 let r_ptr = unsafe { d_h4.add((pos - chunk_start) * hc_dim) };
                 mtp.forward_rows_slot(&self.rt, &self.cfg, sid, r_ptr, &emb_buf[..take * h], take, pos, false)?;
@@ -3740,12 +4898,112 @@ impl PipelineBatchEngine {
         Ok(())
     }
 
-    /// Run ONE batched MTP draft chain across all ready slots in `sids` (`<= 4` users simultaneously!).
-    fn draft_mtp_for_slots(&mut self, slots: &mut [Option<ActiveSlot>], sids: &[usize]) -> Result<()> {
+    /// Losslessly fuse High-Confidence Neural MTP Cascade (`K = 8..11`) + `HybridCpuDrafter`
+    /// onto a C1 TreeWY draft:
+    /// - If `tree` is a pure linear 8-node spine (`depths[7] == 7`) with high confidence (`cum_p[7] >= 0.45`),
+    ///   extends via `mtp.continue_linear_from_tree_leaf` + `propose_chain` up to `K = 11` (`S = 12`, zero extra VRAM)!
+    /// - Otherwise keeps TreeWY branches intact, only grafting CPU tail when `leaf_cum_p >= 0.55`!
+    #[allow(clippy::too_many_arguments)]
+    fn apply_tree_with_cascade_and_cpu<F>(
+        sl: &mut ActiveSlot,
+        mtp: &mut MtpDrafter,
+        rt: &CudaRuntime,
+        cfg: &Qwen4ExpConfig,
+        sid: usize,
+        anchor_pos: usize,
+        mut tree: DraftTree,
+        allowed_mtp: usize,
+        allowed_chain: usize,
+        lookup_emb: F,
+    ) -> Result<()>
+    where
+        F: FnMut(u32, &mut [f32]) -> Result<()>,
+    {
+        let mut spine_toks: Vec<u32> = Vec::with_capacity(11);
+        let mut spine_confs: Vec<f32> = Vec::with_capacity(11);
+        let mut cur = 0usize;
+        while let Some(c) = (cur + 1..tree.tokens.len()).find(|&idx| tree.parents[idx] == cur as i32) {
+            spine_toks.push(tree.tokens[c]);
+            let p_cur = tree.cum_p[cur].max(1e-6);
+            spine_confs.push((tree.cum_p[c] / p_cur).clamp(0.0, 1.0));
+            cur = c;
+        }
+        let leaf_cum_p = tree.cum_p[cur];
+        let is_pure_linear8 = tree.tokens.len() == 8 && tree.depths[7] == 7;
+        let is_greedy = sl.params.temperature <= 0.0;
+        // Temperature-aware Cascade gate (proven optimal on Dual-V100 TreeWY vs S=9..12):
+        // - Greedy (T=0.0): cascade into S=9..12 when cum_p >= 0.68 (JSON/Code spines)
+        // - Stochastic (T>0.0): preserve Top-2 TreeWY branches unless near-deterministic syntax (p >= 0.78)!
+        let (trig_p, keep_p, cont_p) = if is_greedy {
+            (0.68f32, 0.50f32, 0.62f32)
+        } else {
+            (0.78f32, 0.62f32, 0.72f32)
+        };
+
+        // 1. High-Confidence Neural MTP Cascade (K = 8..11, S = 9..12) on pure linear JSON/Code spines!
+        let tail3_strong = is_greedy
+            && leaf_cum_p >= 0.58
+            && spine_confs.len() >= 3
+            && spine_confs[spine_confs.len() - 3..].iter().all(|&p| p >= 0.92);
+        if is_pure_linear8 && (leaf_cum_p >= trig_p || tail3_strong) && allowed_mtp > 7 {
+            let (mut extra_t, mut extra_c) = mtp.continue_linear_from_tree_leaf(
+                rt, cfg, sid, &tree, anchor_pos, allowed_mtp, keep_p, cont_p, lookup_emb,
+            )?;
+            if !extra_t.is_empty() {
+                spine_toks.append(&mut extra_t);
+                spine_confs.append(&mut extra_c);
+                // When GPU MTP's neural cascade stops (e.g. changing JSON counter/field), do NOT blindly
+                // pad with CPU N-gram repeats that cause dead verify tails!
+                sl.draft_tokens = spine_toks;
+                sl.draft_tree = None;
+                return Ok(());
+            }
+        }
+
+        // 2. High-confidence CPU extension (ONLY promote to linear S=9..12 when >= 9 tokens on strong spine!)
+        if leaf_cum_p >= trig_p && spine_toks.len() >= 5 {
+            let ext = sl.cpu_drafter.propose_chain(&spine_toks, &spine_confs, allowed_chain);
+            if ext.len() >= 9 && ext.starts_with(&spine_toks) {
+                sl.draft_tokens = ext;
+                sl.draft_tree = None;
+                return Ok(());
+            }
+            if ext.len() > spine_toks.len() && ext.starts_with(&spine_toks) && leaf_cum_p >= 0.55 && tree.tokens.len() < 12 {
+                let mut parent = cur;
+                for &tok in &ext[spine_toks.len()..] {
+                    if tree.tokens.len() >= 12 {
+                        break;
+                    }
+                    let idx = tree.tokens.len();
+                    tree.tokens.push(tok);
+                    tree.parents[idx] = parent as i32;
+                    tree.depths[idx] = tree.depths[parent] + 1;
+                    tree.anc_masks[idx] = tree.anc_masks[parent] | (1 << idx);
+                    tree.cum_p[idx] = tree.cum_p[parent] * 0.78;
+                    parent = idx;
+                }
+                sl.draft_tokens = ext;
+                sl.draft_tree = Some(tree);
+                return Ok(());
+            }
+        }
+
+        sl.draft_tokens = spine_toks;
+        if tree.tokens.len() >= 2 {
+            sl.draft_tree = Some(tree);
+        }
+        Ok(())
+    }
+
+    /// Run ONE batched MTP + Hybrid CPU (PLD/Skeleton/TAGE/RAS) draft chain across all ready slots!
+    fn draft_mtp_for_slots(&mut self, slots: &mut [Option<ActiveSlot>], sids: &[usize], single_user_on_engine: bool) -> Result<()> {
         if self.mtp.is_none() || self.batch_spec_k == 0 || sids.is_empty() {
             return Ok(());
         }
-        let last_gpu = self.stages[self.stages.len() - 1].gpu_slot;
+        let last_st = &self.stages[self.stages.len() - 1];
+        let last_gpu = last_st.gpu_slot;
+        let c1_cap = last_st.c1_gdn_snaps.max(self.batch_spec_k).min(MAX_BATCH_SPEC_K);
+        let c2_cap = last_st.c2_gdn_snaps.max(self.batch_spec_k).min(6);
         let hc_dim = self.cfg.hc_count * self.cfg.embedding_length;
         let max_ctx_mtp = self.mtp.as_ref().unwrap().max_ctx;
         let max_slots_mtp = self.mtp.as_ref().unwrap().max_slots;
@@ -3755,11 +5013,13 @@ impl PipelineBatchEngine {
         let mut ready_sids: Vec<usize> = Vec::with_capacity(sids.len());
         let mut anchor_toks: Vec<u32> = Vec::with_capacity(sids.len());
         let mut anchor_pos: Vec<usize> = Vec::with_capacity(sids.len());
-        let mut max_allowed_k: Vec<usize> = Vec::with_capacity(sids.len());
+        let mut max_mtp_k: Vec<usize> = Vec::with_capacity(sids.len());
+        let mut max_chain_k: Vec<usize> = Vec::with_capacity(sids.len());
 
         for &sid in sids {
             let Some(sl) = slots[sid].as_mut() else { continue; };
             sl.draft_tokens.clear();
+            sl.draft_tree = None;
             if !sl.is_decoding() || sl.seq_len == 0 {
                 continue;
             }
@@ -3767,52 +5027,92 @@ impl PipelineBatchEngine {
             let lim = if sl.is_mega_exclusive { max_seq } else { slot_limit };
             let rem_ctx = lim.saturating_sub(sl.seq_len + 1);
             let rem_gen = sl.params.max_tokens.saturating_sub(sl.generated);
-            // Adaptive concurrency draft depth:
-            //   B=1 (C1) -> full K=4 (M=5 <= 8); B=2 (C4) -> cap K=3 (M=8 <= 8 fused shexp sweet spot!);
-            //   B>=3 -> cap K=2 to keep HBM2 memory-bound!
-            let group_k_cap = if sids.len() >= 3 {
+            let group_mtp_cap = if sids.len() >= 3 {
                 self.batch_spec_k.min(2)
             } else if sids.len() == 2 {
                 self.batch_spec_k.min(3)
+            } else if single_user_on_engine {
+                c1_cap
             } else {
-                self.batch_spec_k
+                c2_cap
             };
+            let group_chain_cap = group_mtp_cap;
             if !sl.mtp_ready || sid >= max_slots_mtp {
-                // Zero-VRAM PromptLookup 6-gram exact suffix match (<2 us CPU, 0 GPU MTP calls!):
-                // Unlocks lossless speculation on >8K long contexts and Vision turns where MTP is inactive!
-                let pl_cap = group_k_cap.min(rem_ctx).min(rem_gen);
-                if pl_cap > 0 {
-                    let (pl_buf, pl_len, pl_mlen) = sl.prompt_lookup.match_continuation(6, pl_cap);
-                    if pl_mlen >= 6 && pl_len > 0 {
-                        sl.draft_tokens.extend_from_slice(&pl_buf[..pl_len]);
-                    }
+                // Zero-VRAM Hybrid CPU Speculation (PLD + Parameterized Skeleton + GeoTage + Structural RAS)
+                // Cap at K<=7 (S<=8) on >8K long contexts where S=12 QSA verify costs >75ms!
+                let cpu_cap = group_chain_cap.min(7).min(rem_ctx).min(rem_gen);
+                if cpu_cap > 0 {
+                    sl.draft_tokens = sl.cpu_drafter.propose_chain(&[], &[], cpu_cap);
                 }
                 continue;
             }
             let rem_mtp = max_ctx_mtp.saturating_sub(sl.seq_len);
-            let slot_k_cap = if sl.spec_steps >= 6 && sl.spec_acc_ewma < 0.20 {
-                group_k_cap.min(1)
+            let slot_mtp_cap = if sl.spec_steps >= 6 && sl.spec_acc_ewma < 0.20 {
+                group_mtp_cap.min(1)
             } else {
-                group_k_cap
+                group_mtp_cap
             };
-            let allowed = slot_k_cap.min(rem_ctx).min(rem_gen).min(rem_mtp);
-            if allowed == 0 {
+            let allowed_mtp = slot_mtp_cap.min(rem_ctx).min(rem_gen).min(rem_mtp);
+            let allowed_chain = group_chain_cap.min(rem_ctx).min(rem_gen).min(rem_mtp);
+            if allowed_mtp == 0 {
                 continue;
             }
+            // Only use CPU fast-bypass when GPU MTP is NOT active (when MTP is ON, neural drafting
+            // accurately predicts changing JSON counters/fields at 220+ tok/s vs 69 tok/s for blind N-gram!).
+            let allow_bypass = std::env::var("QD_CPU_BYPASS_WITH_MTP").map(|v| v == "1").unwrap_or(false);
+            if allow_bypass && sids.len() == 1 && allowed_chain >= 3 {
+                if let Some(cpu_fast) = sl.cpu_drafter.propose_fast_bypass(allowed_chain) {
+                    sl.draft_tokens = cpu_fast;
+                    sl.mtp_skipped_last_step = true;
+                    sl.mtp_skipped_tok = ptok;
+                    continue;
+                }
+            }
+            // C1 TreeWY Dynamic Confidence Speculative Tree Drafting (Top-2 branching on uncertain tokens, TVD=0!)
+            let want_tree = single_user_on_engine
+                && sids.len() == 1
+                && self.stages.len() >= 2
+                && self.stages.iter().all(|s| s.all_layers_resident)
+                && sl.mrope_pos_delta == 0
+                && sl.params.control_vector_scale.unwrap_or_else(|| if self.cv_cfg.enabled { self.control_vector_scale() } else { 0.0 }) == 0.0
+                && std::env::var("QD_BATCH_TREE").map(|v| v != "0").unwrap_or(true);
+            if want_tree {
+                sl.mtp_skipped_last_step = false;
+                let max_nodes = (1 + allowed_mtp).min(12);
+                let max_depth = allowed_mtp.min(11);
+                let anc_ptr = unsafe { self.d_mtp_anchors.add(sid * hc_dim) };
+                let archive = &self.archive;
+                let cfg = &self.cfg;
+                let emb_name = &self.token_embd_name;
+                let rt = &self.rt;
+                let mtp = self.mtp.as_mut().unwrap();
+                let anchor_pos = sl.seq_len - 1;
+                let tree = mtp.draft_tree_slot(
+                    rt, cfg, sid, anc_ptr, ptok, anchor_pos, max_nodes, max_depth,
+                    |tok, buf| Self::lookup_token_embd_static(archive, cfg, emb_name, tok, buf),
+                )?;
+                Self::apply_tree_with_cascade_and_cpu(
+                    sl, mtp, rt, cfg, sid, anchor_pos, tree, allowed_mtp, allowed_chain,
+                    |tok, buf| Self::lookup_token_embd_static(archive, cfg, emb_name, tok, buf),
+                )?;
+                continue;
+            }
+            sl.mtp_skipped_last_step = false;
             let bi = ready_sids.len();
             let src = unsafe { self.d_mtp_anchors.add(sid * hc_dim) };
             let dst = unsafe { self.d_mtp_batch_in.add(bi * hc_dim) };
-            self.rt.memcpy_d2d(last_gpu, dst as *mut c_void, src as *const c_void, hc_dim * 4)?;
+            self.rt.memcpy_d2d(last_gpu, dst as *mut c_void, src as *mut c_void, hc_dim * 4)?;
             ready_sids.push(sid);
             anchor_toks.push(ptok);
             anchor_pos.push(sl.seq_len - 1);
-            max_allowed_k.push(allowed);
+            max_mtp_k.push(allowed_mtp);
+            max_chain_k.push(allowed_chain);
         }
 
         if ready_sids.is_empty() {
             return Ok(());
         }
-        let max_k = max_allowed_k.iter().copied().max().unwrap_or(0);
+        let max_k = max_mtp_k.iter().copied().max().unwrap_or(0);
         if max_k == 0 {
             return Ok(());
         }
@@ -3824,36 +5124,53 @@ impl PipelineBatchEngine {
         let d_in = self.d_mtp_batch_in as *const f32;
         let min_p = self.mtp_min_p;
         let mtp = self.mtp.as_mut().unwrap();
-        let drafted = mtp.draft_batch_slots(
+        let drafted = mtp.draft_batch_slots_with_conf(
             rt, cfg, &ready_sids, d_in, &anchor_toks, &anchor_pos, max_k, min_p,
             |tok, buf| Self::lookup_token_embd_static(archive, cfg, emb_name, tok, buf),
         )?;
 
         for (bi, &sid) in ready_sids.iter().enumerate() {
             if let Some(sl) = slots[sid].as_mut() {
-                let mut d = drafted[bi].clone();
-                d.truncate(max_allowed_k[bi]);
-                // Hybrid PromptLookup extension: if MTP stopped early, fill from exact >=8-gram match (0 extra GPU cost!)
-                if d.len() < max_allowed_k[bi] {
-                    let (pl_buf, pl_len, pl_mlen) = sl.prompt_lookup.match_continuation(8, max_allowed_k[bi]);
-                    if pl_mlen >= 8 && pl_len > d.len() {
-                        d.clear();
-                        d.extend_from_slice(&pl_buf[..pl_len]);
-                    }
-                }
-                sl.draft_tokens = d;
+                let (mut dt, mut dc) = drafted[bi].clone();
+                dt.truncate(max_mtp_k[bi]);
+                dc.truncate(max_mtp_k[bi]);
+                // Seamless lossless tail chaining: Neural MTP -> 6-gram PLD -> Skeleton -> GeoTage + RAS (up to K=7 on C1!)
+                sl.draft_tokens = sl.cpu_drafter.propose_chain(&dt, &dc, max_chain_k[bi]);
             }
         }
         Ok(())
     }
 
-    fn prepare_decode_inputs_spec(&self, slots: &[Option<ActiveSlot>], sids: &[usize]) -> (Vec<u32>, Vec<i32>, Vec<i32>, usize, f32) {
+    fn prepare_decode_inputs_spec(
+        &self,
+        slots: &[Option<ActiveSlot>],
+        sids: &[usize],
+        single_user_on_engine: bool,
+        allow_c2_pool: bool,
+    ) -> (Vec<u32>, Vec<i32>, Vec<i32>, usize, u8, f32) {
+        let st0 = &self.stages[0];
+        let snap_limit = if sids.len() == 1 && single_user_on_engine {
+            st0.c1_gdn_snaps.max(self.batch_spec_k).min(MAX_BATCH_SPEC_K)
+        } else if sids.len() == 1 && allow_c2_pool {
+            st0.c2_gdn_snaps.max(self.batch_spec_k).min(6)
+        } else {
+            self.batch_spec_k
+        };
         let max_d = sids.iter()
             .filter_map(|&sid| slots[sid].as_ref().map(|sl| sl.draft_tokens.len()))
             .max()
             .unwrap_or(0)
-            .min(self.batch_spec_k);
+            .min(snap_limit);
         let spec_s = 1 + max_d;
+        let snap_pool_mode: u8 = if spec_s <= st0.max_gdn_snaps + 1 {
+            0
+        } else if sids.len() == 1 && single_user_on_engine && spec_s <= st0.c1_gdn_snaps + 1 {
+            2
+        } else if sids.len() == 1 && allow_c2_pool && spec_s <= st0.c2_gdn_snaps + 1 {
+            1
+        } else {
+            0
+        };
         let mut toks = Vec::with_capacity(sids.len() * spec_s);
         let mut poss = Vec::with_capacity(sids.len());
         let mut dels = Vec::with_capacity(sids.len());
@@ -3871,7 +5188,7 @@ impl PipelineBatchEngine {
             let eff = if self.cv_cfg.auto_shield { sl.shield.effective_scale(base) } else { base };
             if cv == 0.0 { cv = eff; }
         }
-        (toks, poss, dels, spec_s, cv)
+        (toks, poss, dels, spec_s, snap_pool_mode, cv)
     }
 
     /// Thread-safe Zero-Bubble Stage-1 Verify + Stage-1 GDN Rollback + Batched MTP KV Catch-Up & Drafting!
@@ -3892,11 +5209,14 @@ impl PipelineBatchEngine {
         mtp_min_p: f32,
         slot_concurrent_limit: usize,
         max_seq_len: usize,
+        half: usize,
+        single_user_on_engine: bool,
         slots_slice: &mut [Option<ActiveSlot>],
         slot_base: usize,
         sids: &[usize],
         start_poss: &[i32],
         spec_s: usize,
+        snap_pool_mode: u8,
         logits_all: &[f32],
     ) -> Result<(Vec<(usize, usize)>, Vec<(usize, Vec<u32>, u64, bool)>)> {
         let b = sids.len();
@@ -3986,11 +5306,17 @@ impl PipelineBatchEngine {
                     sl.generated += 1;
                     sl.shield.observe_token(next_tok);
                     sl.all_tokens.push(next_tok);
-                    sl.prompt_lookup.push(next_tok);
+                    sl.cpu_drafter.push_token(next_tok);
                     sl.pending_tok = Some(next_tok);
 
                     let piece = sl.decoder.push_bytes(&tokenizer.decode_token_bytes(next_tok));
                     if !piece.is_empty() {
+                        // Bilingual EN/CJK paraphrased soft-loop pivot inside `<think>`!
+                        if sl.guard.in_think && sl.soft_loop.observe_think_text(&piece) {
+                            sl.guard.think_budget = sl.guard.think_tokens + 1;
+                            sl.orig_think_budget = sl.guard.think_tokens + 1;
+                            sl.soft_loop.clear();
+                        }
                         let prev_len = sl.full_text.len();
                         sl.full_text.push_str(&piece);
                         let mut cut_at: Option<usize> = None;
@@ -4060,10 +5386,13 @@ impl PipelineBatchEngine {
                 // P0-1 Fix (WenFeng PR #22-3 / PR #5): NEVER park vision, mega, or abnormally ended slots,
                 // and ALWAYS roll back speculative GDN state to `acc` BEFORE parking so rejected draft tokens
                 // NEVER contaminate multi-turn prefix cache!
-                let can_park = !abnormal_end && sl.image_embeds.is_none() && !sl.is_mega_exclusive;
+                // Skip redundant turn-end re-parking on >=1K prompts when generated delta < 96 tokens
+                // (early_sys_end / early_user_end ALREADY parked the prompt prefix -> prevents blocking the next turn's TTFT!).
+                let skip_tiny_delta_park = sl.prompt_tokens.len() >= 1024 && sl.generated < 96;
+                let can_park = !abnormal_end && sl.image_embeds.is_none() && !sl.is_mega_exclusive && !skip_tiny_delta_park;
                 if can_park {
                     if spec_s > 1 && acc < spec_s - 1 {
-                        Self::rollback_stage_gdn_snapshot(rt, cfg, st_last, sid, acc)?;
+                        Self::rollback_stage_gdn_snapshot(rt, cfg, st_last, sid, acc, snap_pool_mode, half)?;
                         stage0_rollbacks.push((sid, acc));
                     }
                     let park_mtp = sl.mtp_ready && mtp.is_some() && sl.all_tokens.len() == start_pos + acc + 1;
@@ -4080,10 +5409,21 @@ impl PipelineBatchEngine {
                 slots_slice[local_idx] = None;
             } else {
                 if spec_s > 1 && acc < spec_s - 1 {
-                    Self::rollback_stage_gdn_snapshot(rt, cfg, st_last, sid, acc)?;
+                    Self::rollback_stage_gdn_snapshot(rt, cfg, st_last, sid, acc, snap_pool_mode, half)?;
                     stage0_rollbacks.push((sid, acc));
                 }
                 if sl.mtp_ready && mtp.is_some() {
+                    if sl.mtp_skipped_last_step && start_pos >= 1 {
+                        if let Some(ref mut mtp_d) = mtp {
+                            if start_pos - 1 < mtp_d.max_ctx && sid < mtp_d.max_slots {
+                                let mut eb = vec![0.0f32; h];
+                                Self::lookup_token_embd_static(archive, cfg, token_embd_name, sl.mtp_skipped_tok, &mut eb)?;
+                                let anc_ptr = unsafe { d_mtp_anchors.add(sid * hc_dim) };
+                                mtp_d.forward_rows_slot(rt, cfg, sid, anc_ptr, &eb, 1, start_pos - 1, false)?;
+                            }
+                        }
+                        sl.mtp_skipped_last_step = false;
+                    }
                     let src = unsafe { d_h4_last.add((bi * spec_s + acc) * hc_dim) };
                     let dst = unsafe { d_mtp_anchors.add(sid * hc_dim) };
                     rt.memcpy_d2d(last_gpu, dst as *mut c_void, src as *const c_void, hc_dim * 4)?;
@@ -4145,14 +5485,18 @@ impl PipelineBatchEngine {
             if let Some(ref mut mtp_d) = mtp {
                 let max_ctx_mtp = mtp_d.max_ctx;
                 let max_slots_mtp = mtp_d.max_slots;
+                let c1_cap = st_last.c1_gdn_snaps.max(batch_spec_k).min(MAX_BATCH_SPEC_K);
+                let c2_cap = st_last.c2_gdn_snaps.max(batch_spec_k).min(6);
                 let mut ready_sids: Vec<usize> = Vec::with_capacity(alive_sids.len());
                 let mut anchor_toks: Vec<u32> = Vec::with_capacity(alive_sids.len());
                 let mut anchor_pos: Vec<usize> = Vec::with_capacity(alive_sids.len());
-                let mut max_allowed_k: Vec<usize> = Vec::with_capacity(alive_sids.len());
+                let mut max_mtp_k: Vec<usize> = Vec::with_capacity(alive_sids.len());
+                let mut max_chain_k: Vec<usize> = Vec::with_capacity(alive_sids.len());
 
                 for &sid in &alive_sids {
                     let Some(sl) = slots_slice[sid - slot_base].as_mut() else { continue; };
                     sl.draft_tokens.clear();
+                    sl.draft_tree = None;
                     if !sl.is_decoding() || sl.seq_len == 0 {
                         continue;
                     }
@@ -4160,28 +5504,61 @@ impl PipelineBatchEngine {
                     let lim = if sl.is_mega_exclusive { max_seq_len } else { slot_concurrent_limit };
                     let rem_ctx = lim.saturating_sub(sl.seq_len + 1);
                     let rem_gen = sl.params.max_tokens.saturating_sub(sl.generated);
-                    let group_k_cap = if alive_sids.len() >= 3 {
+                    let group_mtp_cap = if alive_sids.len() >= 3 {
                         batch_spec_k.min(2)
                     } else if alive_sids.len() == 2 {
                         batch_spec_k.min(3)
+                    } else if single_user_on_engine {
+                        c1_cap
                     } else {
-                        batch_spec_k
+                        c2_cap
                     };
+                    let group_chain_cap = group_mtp_cap;
                     if !sl.mtp_ready || sid >= max_slots_mtp {
-                        // Zero-VRAM PromptLookup 6-gram exact suffix match for >8K / vision slots!
-                        let pl_cap = group_k_cap.min(rem_ctx).min(rem_gen);
-                        if pl_cap > 0 {
-                            let (pl_buf, pl_len, pl_mlen) = sl.prompt_lookup.match_continuation(6, pl_cap);
-                            if pl_mlen >= 6 && pl_len > 0 {
-                                sl.draft_tokens.extend_from_slice(&pl_buf[..pl_len]);
-                            }
+                        let cpu_cap = group_chain_cap.min(7).min(rem_ctx).min(rem_gen);
+                        if cpu_cap > 0 {
+                            sl.draft_tokens = sl.cpu_drafter.propose_chain(&[], &[], cpu_cap);
                         }
                         continue;
                     }
                     let rem_mtp = max_ctx_mtp.saturating_sub(sl.seq_len);
-                    let slot_k_cap = if sl.spec_steps >= 6 && sl.spec_acc_ewma < 0.20 { group_k_cap.min(1) } else { group_k_cap };
-                    let allowed = slot_k_cap.min(rem_ctx).min(rem_gen).min(rem_mtp);
-                    if allowed == 0 { continue; }
+                    let slot_mtp_cap = if sl.spec_steps >= 6 && sl.spec_acc_ewma < 0.20 { group_mtp_cap.min(1) } else { group_mtp_cap };
+                    let allowed_mtp = slot_mtp_cap.min(rem_ctx).min(rem_gen).min(rem_mtp);
+                    let allowed_chain = group_chain_cap.min(rem_ctx).min(rem_gen).min(rem_mtp);
+                    if allowed_mtp == 0 { continue; }
+                    let allow_bypass = std::env::var("QD_CPU_BYPASS_WITH_MTP").map(|v| v == "1").unwrap_or(false);
+                    if allow_bypass && alive_sids.len() == 1 && allowed_chain >= 3 {
+                        if let Some(cpu_fast) = sl.cpu_drafter.propose_fast_bypass(allowed_chain) {
+                            sl.draft_tokens = cpu_fast;
+                            sl.mtp_skipped_last_step = true;
+                            sl.mtp_skipped_tok = ptok;
+                            continue;
+                        }
+                    }
+                    // C1 TreeWY re-draft right after transitioning from linear/fast-bypass step back to solo C1!
+                    let want_tree = single_user_on_engine
+                        && alive_sids.len() == 1
+                        && st_last.all_layers_resident
+                        && sl.mrope_pos_delta == 0
+                        && sl.params.control_vector_scale.unwrap_or(0.0) == 0.0
+                        && std::env::var("QD_BATCH_TREE").map(|v| v != "0").unwrap_or(true);
+                    if want_tree {
+                        sl.mtp_skipped_last_step = false;
+                        let max_nodes = (1 + allowed_mtp).min(12);
+                        let max_depth = allowed_mtp.min(11);
+                        let anc_ptr = unsafe { d_mtp_anchors.add(sid * hc_dim) };
+                        let anchor_pos = sl.seq_len - 1;
+                        let tree = mtp_d.draft_tree_slot(
+                            rt, cfg, sid, anc_ptr, ptok, anchor_pos, max_nodes, max_depth,
+                            |tok, buf| Self::lookup_token_embd_static(archive, cfg, token_embd_name, tok, buf),
+                        )?;
+                        Self::apply_tree_with_cascade_and_cpu(
+                            sl, mtp_d, rt, cfg, sid, anchor_pos, tree, allowed_mtp, allowed_chain,
+                            |tok, buf| Self::lookup_token_embd_static(archive, cfg, token_embd_name, tok, buf),
+                        )?;
+                        continue;
+                    }
+                    sl.mtp_skipped_last_step = false;
                     let bi = ready_sids.len();
                     let src = unsafe { d_mtp_anchors.add(sid * hc_dim) };
                     let dst = unsafe { d_mtp_batch_in.add(bi * hc_dim) };
@@ -4189,29 +5566,24 @@ impl PipelineBatchEngine {
                     ready_sids.push(sid);
                     anchor_toks.push(ptok);
                     anchor_pos.push(sl.seq_len - 1);
-                    max_allowed_k.push(allowed);
+                    max_mtp_k.push(allowed_mtp);
+                    max_chain_k.push(allowed_chain);
                 }
 
                 if !ready_sids.is_empty() {
-                    let max_k = max_allowed_k.iter().copied().max().unwrap_or(0);
+                    let max_k = max_mtp_k.iter().copied().max().unwrap_or(0);
                     if max_k > 0 {
-                        let drafted = mtp_d.draft_batch_slots(
+                        let drafted = mtp_d.draft_batch_slots_with_conf(
                             rt, cfg, &ready_sids, d_mtp_batch_in as *const f32,
                             &anchor_toks, &anchor_pos, max_k, mtp_min_p,
                             |tok, buf| Self::lookup_token_embd_static(archive, cfg, token_embd_name, tok, buf),
                         )?;
                         for (bi, &sid) in ready_sids.iter().enumerate() {
                             if let Some(sl) = slots_slice[sid - slot_base].as_mut() {
-                                let mut d = drafted[bi].clone();
-                                d.truncate(max_allowed_k[bi]);
-                                if d.len() < max_allowed_k[bi] {
-                                    let (pl_buf, pl_len, pl_mlen) = sl.prompt_lookup.match_continuation(8, max_allowed_k[bi]);
-                                    if pl_mlen >= 8 && pl_len > d.len() {
-                                        d.clear();
-                                        d.extend_from_slice(&pl_buf[..pl_len]);
-                                    }
-                                }
-                                sl.draft_tokens = d;
+                                let (mut dt, mut dc) = drafted[bi].clone();
+                                dt.truncate(max_mtp_k[bi]);
+                                dc.truncate(max_mtp_k[bi]);
+                                sl.draft_tokens = sl.cpu_drafter.propose_chain(&dt, &dc, max_chain_k[bi]);
                             }
                         }
                     }
@@ -4222,25 +5594,270 @@ impl PipelineBatchEngine {
         Ok((stage0_rollbacks, to_park))
     }
 
+    /// Lossless (`TVD = 0`) C1 TreeWY Verification + GDN Snapshot Rollback + QSA KV Compaction + MTP KV Sync & Next Tree Draft!
+    fn finish_tree_c1(
+        &mut self,
+        slots: &mut [Option<ActiveSlot>],
+        sid: usize,
+        start_pos: usize,
+        tree: &DraftTree,
+        logits_all: &[f32],
+    ) -> Result<()> {
+        let n_b = tree.tokens.len();
+        let v_sz = self.cfg.vocab_size;
+        let h = self.cfg.embedding_length;
+        let hc_dim = self.cfg.hc_count * h;
+        let eos_id = self.tokenizer.eos_id;
+        let im_end_id = self.tokenizer.im_end_id;
+        let is_packed = logits_all.len() == n_b;
+        let half = (self.max_slots / 2).max(1);
+        let last_idx = self.stages.len() - 1;
+        let last_gpu = self.stages[last_idx].gpu_slot;
+        let d_h4_last = self.stages[last_idx].arena.d_h4;
+
+        let mut cur = 0usize;
+        let mut path: Vec<usize> = Vec::with_capacity(n_b);
+        path.push(0);
+        let mut accepted_toks: Vec<u32> = Vec::with_capacity(n_b);
+        let mut finished = false;
+        let mut abnormal_end = false;
+        let mut to_park: Option<(Vec<u32>, u64, bool)> = None;
+
+        {
+            let Some(sl) = slots[sid].as_mut() else { return Ok(()); };
+            sl.draft_tokens.clear();
+            sl.draft_tree = None;
+
+            loop {
+                let depth_cur = tree.depths[cur] as usize;
+                let tok_pos = start_pos + depth_cur + 1;
+                let mut next_tok = if is_packed {
+                    logits_all[cur].to_bits()
+                } else {
+                    let row_logits = &logits_all[cur * v_sz..(cur + 1) * v_sz];
+                    sample_gumbel_max(
+                        row_logits,
+                        sl.params.temperature,
+                        sl.params.top_k,
+                        sl.params.top_p,
+                        sl.params.seed,
+                        tok_pos as u64,
+                    )
+                };
+
+                let mut forced_override = false;
+                if let Some(ft) = sl.force_next_tok.take() {
+                    if ft != next_tok { forced_override = true; }
+                    next_tok = ft;
+                }
+                if sl.guard.in_think
+                    && sl.orig_think_budget > 0
+                    && sl.guard.think_tokens + 1 >= sl.guard.think_budget
+                    && sl.guard.think_budget < sl.orig_think_budget + 16
+                    && sl.generated + 24 < sl.params.max_tokens
+                {
+                    let b = self.tokenizer.decode_token_bytes(next_tok);
+                    if !b.contains(&b'\n') {
+                        sl.guard.think_budget += 1;
+                    }
+                }
+                match sl.guard.observe(next_tok) {
+                    GuardAction::Continue => {}
+                    GuardAction::ForceCloseThink(end_id) => {
+                        if end_id != next_tok {
+                            forced_override = true;
+                            sl.force_next_tok = self.tokenizer.token_to_id.get("ĊĊ").copied();
+                        }
+                        next_tok = end_id;
+                    }
+                    GuardAction::ForceStopLoop => { finished = true; abnormal_end = true; }
+                }
+                if next_tok == eos_id || Some(next_tok) == im_end_id {
+                    finished = true;
+                }
+
+                if !finished {
+                    if sl.first_token_at.is_none() {
+                        sl.first_token_at = Some(Instant::now());
+                    }
+                    sl.generated += 1;
+                    sl.shield.observe_token(next_tok);
+                    sl.all_tokens.push(next_tok);
+                    sl.cpu_drafter.push_token(next_tok);
+                    sl.pending_tok = Some(next_tok);
+
+                    let piece = sl.decoder.push_bytes(&self.tokenizer.decode_token_bytes(next_tok));
+                    if !piece.is_empty() {
+                        if sl.guard.in_think && sl.soft_loop.observe_think_text(&piece) {
+                            sl.guard.think_budget = sl.guard.think_tokens + 1;
+                            sl.orig_think_budget = sl.guard.think_tokens + 1;
+                            sl.soft_loop.clear();
+                        }
+                        let prev_len = sl.full_text.len();
+                        sl.full_text.push_str(&piece);
+                        let mut cut_at: Option<usize> = None;
+                        for stop_s in &sl.params.stop_strings {
+                            if stop_s.is_empty() { continue; }
+                            let mut win_start = prev_len.saturating_sub(stop_s.len());
+                            while win_start > 0 && !sl.full_text.is_char_boundary(win_start) {
+                                win_start -= 1;
+                            }
+                            if let Some(rel) = sl.full_text[win_start..].find(stop_s.as_str()) {
+                                let abs = win_start + rel;
+                                cut_at = Some(match cut_at { Some(c) => c.min(abs), None => abs });
+                            }
+                        }
+                        if let Some(abs) = cut_at {
+                            if abs > prev_len {
+                                let prefix = sl.full_text[prev_len..abs].to_string();
+                                let _ = sl.reply_tx.send(BatchStreamEvent::Token(prefix));
+                            }
+                            sl.full_text.truncate(abs);
+                            finished = true;
+                        } else if sl.reply_tx.send(BatchStreamEvent::Token(piece)).is_err() {
+                            finished = true;
+                            abnormal_end = true;
+                        }
+                    }
+                    let slot_lim = if sl.is_mega_exclusive { self.max_seq_len } else { self.slot_concurrent_limit };
+                    if sl.generated >= sl.params.max_tokens || tok_pos + 1 >= slot_lim {
+                        finished = true;
+                    }
+                }
+
+                if finished {
+                    break;
+                }
+                if !forced_override {
+                    if let Some(child) = (cur + 1..n_b).find(|&c| tree.parents[c] == cur as i32 && tree.tokens[c] == next_tok) {
+                        path.push(child);
+                        accepted_toks.push(next_tok);
+                        cur = child;
+                        continue;
+                    }
+                }
+                break;
+            }
+
+            let acc = accepted_toks.len();
+            sl.seq_len = start_pos + acc + 1;
+            if n_b > 1 {
+                let rate = (acc as f32) / ((n_b - 1) as f32);
+                sl.spec_acc_ewma = 0.8 * sl.spec_acc_ewma + 0.2 * rate;
+                sl.spec_steps = sl.spec_steps.saturating_add(1);
+            }
+
+            if finished {
+                let total_ms = sl.admitted_at.elapsed().as_secs_f64() * 1000.0;
+                let ttft_ms = sl.first_token_at
+                    .map(|t| t.duration_since(sl.admitted_at).as_secs_f64() * 1000.0)
+                    .unwrap_or(total_ms);
+                let dec_ms = (total_ms - ttft_ms).max(0.001);
+                let stats = BatchRequestStats {
+                    prompt_tokens: sl.prompt_tokens.len(),
+                    cached_prefix_tokens: sl.cached_prefix_tokens,
+                    generated_tokens: sl.generated,
+                    ttft_ms,
+                    total_ms,
+                    decode_tok_s: if sl.generated > 1 { ((sl.generated - 1) as f64) / (dec_ms / 1000.0) } else { 0.0 },
+                };
+                let _ = sl.reply_tx.send(BatchStreamEvent::Done(stats));
+                let skip_tiny_delta_park = sl.prompt_tokens.len() >= 1024 && sl.generated < 96;
+                let can_park = !abnormal_end && sl.image_embeds.is_none() && !sl.is_mega_exclusive && !skip_tiny_delta_park;
+                if can_park {
+                    let park_mtp = sl.mtp_ready && self.mtp.is_some() && sl.all_tokens.len() == start_pos + acc + 1;
+                    to_park = Some((sl.all_tokens.clone(), sl.cache_ns, park_mtp));
+                }
+            }
+        }
+
+        // 1. Exact GDN state rollback to `cur` across ALL pipeline stages!
+        if cur < n_b - 1 {
+            for st in &self.stages {
+                Self::rollback_stage_gdn_snapshot(&self.rt, &self.cfg, st, sid, cur, 2, half)?;
+            }
+        }
+        // 2. Exact QSA Q8_0 KV compaction across ALL pipeline stages if branch jumped!
+        if path.iter().enumerate().any(|(j, &nid)| nid != j) {
+            let mut src_offs = QdSlotLens16 { v: [0; 16] };
+            for (j, &nid) in path.iter().enumerate() {
+                src_offs.v[j] = nid as i32;
+            }
+            for st in &self.stages {
+                for qi in 0..st.qsa_k_cache.len() {
+                    self.rt.q8_kv_compact_rows(
+                        st.gpu_slot,
+                        st.qsa_k_cache[qi][sid],
+                        st.qsa_v_cache[qi][sid],
+                        start_pos,
+                        src_offs,
+                        path.len(),
+                        self.cfg.head_count_kv,
+                        self.cfg.key_length,
+                    )?;
+                }
+            }
+        }
+        // 3. Sync MTP KV along accepted tree path & update anchor residual `d_h4[cur]`!
+        let need_mtp_sync = if finished {
+            to_park.as_ref().map(|t| t.2).unwrap_or(false)
+        } else {
+            slots[sid].as_ref().map(|sl| sl.mtp_ready).unwrap_or(false)
+        };
+        if need_mtp_sync {
+            if let Some(ref mut mtp_d) = self.mtp {
+                let acc = accepted_toks.len();
+                if acc > 0 && start_pos + acc < mtp_d.max_ctx && sid < mtp_d.max_slots {
+                    let mut emb_acc = vec![0.0f32; acc * h];
+                    for j in 0..acc {
+                        Self::lookup_token_embd_static(
+                            &self.archive, &self.cfg, &self.token_embd_name,
+                            accepted_toks[j], &mut emb_acc[j * h..(j + 1) * h],
+                        )?;
+                    }
+                    mtp_d.append_kv_from_nodes_slot(&self.rt, &self.cfg, sid, d_h4_last, &path[..acc], &emb_acc, start_pos)?;
+                }
+                let src = unsafe { d_h4_last.add(cur * hc_dim) };
+                let dst = unsafe { self.d_mtp_anchors.add(sid * hc_dim) };
+                self.rt.memcpy_d2d(last_gpu, dst as *mut c_void, src as *const c_void, hc_dim * 4)?;
+            }
+        }
+
+        if finished {
+            if let Some((toks, ns, park_mtp)) = to_park {
+                let _ = self.park_slot(sid, &toks, ns, park_mtp);
+            }
+            slots[sid] = None;
+        } else {
+            self.draft_mtp_for_slots(slots, &[sid], true)?;
+        }
+        Ok(())
+    }
+
     /// Lossless (`TVD = 0`) Batched Speculative Verification, GDN Rollback, MTP KV Catch-Up & Next-Step Drafting!
+    #[allow(clippy::too_many_arguments)]
     fn finish_spec_group(
         &mut self,
         slots: &mut [Option<ActiveSlot>],
         sids: &[usize],
         start_poss: &[i32],
         spec_s: usize,
+        snap_pool_mode: u8,
+        single_user_on_engine: bool,
         logits_all: &[f32],
     ) -> Result<()> {
         let last_idx = self.stages.len() - 1;
+        let half = (self.max_slots / 2).max(1);
         let (rb0, to_park) = Self::finish_spec_group_on_stage1(
             &self.rt, &self.cfg, &self.archive, &self.tokenizer, &self.token_embd_name,
             &self.stages[last_idx], &mut self.mtp, self.d_mtp_anchors, self.d_mtp_batch_in,
             self.batch_spec_k, self.mtp_min_p, self.slot_concurrent_limit, self.max_seq_len,
-            slots, 0, sids, start_poss, spec_s, logits_all,
+            half, single_user_on_engine,
+            slots, 0, sids, start_poss, spec_s, snap_pool_mode, logits_all,
         )?;
         if last_idx > 0 {
             for (sid, acc) in rb0 {
-                Self::rollback_stage_gdn_snapshot(&self.rt, &self.cfg, &self.stages[0], sid, acc)?;
+                Self::rollback_stage_gdn_snapshot(&self.rt, &self.cfg, &self.stages[0], sid, acc, snap_pool_mode, half)?;
             }
         }
         for (sid, toks, ns, park_mtp) in to_park {
@@ -4318,13 +5935,22 @@ impl PipelineBatchEngine {
                     sl.first_token_at = Some(Instant::now());
                 }
                 sl.generated += 1;
-                sl.shield.observe_token(next_tok);
+                if self.cv_cfg.auto_shield {
+                    sl.shield.observe_token(next_tok);
+                }
                 sl.all_tokens.push(next_tok);
-                sl.prompt_lookup.push(next_tok);
+                if sl.cpu_drafter_primed {
+                    sl.cpu_drafter.push_token(next_tok);
+                }
                 sl.pending_tok = Some(next_tok);
 
                 let piece = sl.decoder.push_bytes(&self.tokenizer.decode_token_bytes(next_tok));
                 if !piece.is_empty() {
+                    if sl.guard.in_think && sl.soft_loop.observe_think_text(&piece) {
+                        sl.guard.think_budget = sl.guard.think_tokens + 1;
+                        sl.orig_think_budget = sl.guard.think_tokens + 1;
+                        sl.soft_loop.clear();
+                    }
                     let prev_len = sl.full_text.len();
                     sl.full_text.push_str(&piece);
                     let mut cut_at: Option<usize> = None;
@@ -4355,6 +5981,12 @@ impl PipelineBatchEngine {
                 let slot_lim = if sl.is_mega_exclusive { self.max_seq_len } else { self.slot_concurrent_limit };
                 if sl.generated >= sl.params.max_tokens || sl.seq_len + 1 >= slot_lim {
                     finished = true;
+                }
+                // Prime HybridCpuDrafter AFTER Token #1 SSE chunk is flushed to the client (0ms TTFT overhead!)
+                if !finished && !sl.cpu_drafter_primed {
+                    sl.cpu_drafter.prime_prompt(&sl.prompt_tokens, self.cfg.ple_image_token_id, v_sz as u32);
+                    sl.cpu_drafter.push_token(next_tok);
+                    sl.cpu_drafter_primed = true;
                 }
             }
 
@@ -4457,14 +6089,36 @@ impl Drop for PipelineBatchEngine {
         let last_gpu = self.stages.last().map(|s| s.gpu_slot).unwrap_or(0);
         for st in &mut self.stages {
             let g = st.gpu_slot;
-            for (_, ge) in st.decode_graphs.drain() {
+            if let Ok(mut gcache) = st.decode_graphs.lock() {
+                for (_, ge) in gcache.0.drain() {
+                    self.rt.graph_destroy(g, ge);
+                }
+                gcache.1.clear();
+            }
+            if let Ok(mut pcache) = st.prefill_graphs.lock() {
+                for (_, ge) in pcache.0.drain() {
+                    self.rt.graph_destroy(g, ge);
+                }
+                pcache.1.clear();
+            }
+            for vs in &st.vram_gdn_conv {
+                for &p in vs { if !p.is_null() { self.rt.free_gpu(g, p as *mut c_void); } }
+            }
+            for vs in &st.vram_gdn_ssm {
+                for &p in vs { if !p.is_null() { self.rt.free_gpu(g, p); } }
+            }
+            for (_, ge) in st.tree_graphs.0.drain() {
                 self.rt.graph_destroy(g, ge);
             }
+            st.tree_graphs.1.clear();
             if !st.arena.d_step_meta.is_null() {
                 self.rt.free_gpu(g, st.arena.d_step_meta as *mut c_void);
             }
             if !st.arena.d_sample_meta.is_null() {
                 self.rt.free_gpu(g, st.arena.d_sample_meta as *mut c_void);
+            }
+            if !st.arena.d_tree_meta.is_null() {
+                self.rt.free_gpu(g, st.arena.d_tree_meta as *mut c_void);
             }
             for &p in &st.d_qsa_k_tables { if !p.is_null() { self.rt.free_gpu(g, p as *mut c_void); } }
             for &p in &st.d_qsa_v_tables { if !p.is_null() { self.rt.free_gpu(g, p as *mut c_void); } }
@@ -4472,6 +6126,10 @@ impl Drop for PipelineBatchEngine {
             for &p in &st.d_gdn_ssm_tables { if !p.is_null() { self.rt.free_gpu(g, p as *mut c_void); } }
             for &p in &st.d_gdn_conv_snap_tables { if !p.is_null() { self.rt.free_gpu(g, p as *mut c_void); } }
             for &p in &st.d_gdn_ssm_snap_tables { if !p.is_null() { self.rt.free_gpu(g, p as *mut c_void); } }
+            for &p in &st.d_gdn_c1_conv_snap_tables { if !p.is_null() { self.rt.free_gpu(g, p as *mut c_void); } }
+            for &p in &st.d_gdn_c1_ssm_snap_tables { if !p.is_null() { self.rt.free_gpu(g, p as *mut c_void); } }
+            for &p in &st.d_gdn_c2_conv_snap_tables { if !p.is_null() { self.rt.free_gpu(g, p as *mut c_void); } }
+            for &p in &st.d_gdn_c2_ssm_snap_tables { if !p.is_null() { self.rt.free_gpu(g, p as *mut c_void); } }
             if !st.cert_head_q4.is_null() {
                 self.rt.free_gpu(g, st.cert_head_q4);
             }

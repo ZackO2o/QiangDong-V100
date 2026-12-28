@@ -8,13 +8,13 @@
 
 **Volta は終わらない。Dual Tesla V100-32GB 向けにゼロから構築した Pure Rust（外部クレートゼロ）＋ ネイティブ `sm_70` CUDA 推論エンジン**
 
-*1M コンテキスト · C4 並列 195.8 tok/s · 100.0% Hot MoE VRAM 常駐 · Full-HD OCR · 664 / 664 Zero-Spill SASS*
+*C4 並列 319.9 tok/s · C1 JSON 224.7 / コード 155.0 / 散文 134.3 tok/s · 1M コンテキスト · 100.0% Hot MoE · Full-HD OCR · 822 / 822 Zero-Spill SASS*
 
 <p>
   <a href="https://github.com/ZackO2o/QiangDong-V100/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/Release-v1.0.0-F5B700?style=for-the-badge&logo=github" alt="Release v1.0.0"/></a>
-  <img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20(664%2F664%200--Spill)-00E5FF?style=for-the-badge&logo=nvidia&logoColor=000" alt="Volta sm_70"/>
+  <img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20(822%2F822%200--Spill)-00E5FF?style=for-the-badge&logo=nvidia&logoColor=000" alt="Volta sm_70"/>
   <img src="https://img.shields.io/badge/Rust-Zero%20External%20Crates-F97316?style=for-the-badge&logo=rust&logoColor=fff" alt="Pure Rust"/>
-  <img src="https://img.shields.io/badge/Context-1%2C048%2C576%20(1M)-10B981?style=for-the-badge" alt="1M Context"/>
+  <img src="https://img.shields.io/badge/Context-512K%20%2F%201M%20Native-10B981?style=for-the-badge" alt="512K / 1M Context"/>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-A855F7?style=for-the-badge" alt="MIT + NO CLAUDE License"/></a>
 </p>
 
@@ -33,7 +33,7 @@
 >
 > **私たちはその常識を覆すため、ベアメタルから専用推論エンジンを完全新規開発しました。**
 >
-> **QiangDong-V100 `v1.0.0`** は、旧世代 Dual-Socket X99 サーバー上の **2 枚の Tesla V100 PCIe 32GB** を、**1,048,576（1M）コンテキスト・1920×1080 Full-HD 視覚 OCR・4 ユーザー同時 `195.8 tok/s` の厳密無損失（`TVD=0`）投機的デコード**をこなすプロダクション推論ノードへと変貌させます。全 **512 MoE エキスパートが `100.0%` HBM2 常駐**、Rust 外部クレート依存 **ゼロ**、そして **全 `664 / 664` Volta `sm_70` カーネルが `0 bytes stack / 0 bytes register spill` 監査を完全通過**しています。
+> **QiangDong-V100 `v1.0.0`** は、旧世代 Dual-Socket X99 サーバー上の **2 枚の Tesla V100 PCIe 32GB** を、**`Swift-1.5-Qwen3.8-Flash-Next` ＋ `Hy4.1` のデュアルアーキテクチャ対応プロダクション推論ノード**へと変貌させます。4 並列最大 **`319.9 tok/s`（`80.0 tok/s/user`）**、単一ストリーム **JSON `224.7` / コード `155.0` / 散文 `134.3 tok/s`**、Agent 2.5K 新規セッション TTFT **`49.5 ms`**、**1,048,576（1M）コンテキスト**＆**1920×1080 Full-HD OCR** を実現。Rust 外部クレート **ゼロ**、本番 QA **`56 / 56` 完全合格**、そして **全 `822 / 822` Volta `sm_70` カーネルが `0 bytes stack / 0 bytes register spill` 監査を完全通過**しています。
 
 ---
 
@@ -41,14 +41,14 @@
 
 | 主要指標 | 実機検証結果 (`2× V100 PCIe 32GB`) | コア技術 |
 | :--- | :--- | :--- |
-| **4 並列最大スループット (C4)** | **`195.8 tok/s`**（`51.8 tok/s/user`、受容率 **`92.9%`**） | `DFly2.1` ＋ 閉形式 Dinkelbach ＋ 異種 `S` パッキング |
-| **単一ストリーム・コード生成 (C1)** | **`119.3 – 131.3 tok/s`**（`T=0.6` で **`113.4 tok/s`**、`TVD=0`） | Direct-`Q8_1` `DFly2.1` ＋ 6-Gram 高速バイパス ＋ 厳密検証 |
-| **Prefill ピーク / Warm Prefix 再利用** | **`1,142.4 tok/s`** · **`108.3 ms` (`200.0×`)** / **`413.2 ms` (`307.8×`)** | Layer-Major `2048` HMMA ＋ 4 スロット最長一致 KV キャッシュ |
-| **最大ネイティブ・コンテキスト長** | **`1,048,576` tokens (1M)**（**128K Dual-NIAH PASS @ `28.7 tok/s`**） | `34 B/tok` プール Indexer ＋ `8.45 GB` Host-RAM Paged `Q8_0` KV |
-| **MoE エキスパート VRAM 常駐率** | **`100.0% Hot`（`20,992 / 20,992` 全常駐、`SOA=41L`）** | `4×32K` / `1×1M` 両モードで PCIe スワップ **ゼロ** |
-| **Full-HD マルチモーダル OCR** | **`1920×1080` (`2,138` tok) — `100%` 完全一致 OCR ＋ 3D 空間位置** | `SigLIP2` `O(1)` 6 MiB Flash-MHA ＋ 厳密インターリーブ 3D `IM-RoPE` |
-| **Volta `sm_70` カーネル品質** | **`664 / 664` カーネル `0 B Stack / 0 B Spill`** | 独自 CUDA 12.4 ＋ Pure Rust（警告 `0`、単体テスト `19/19` PASS） |
-| **API 互換性** | **OpenAI `/v1/chat/completions` ＋ Anthropic `/v1/messages`** | SSE ストリーミング、Tool Calling、画像 Base64/URL、思考途中切れ防止 |
+| **Qwen3.8-Flash 4 並列 (C4)** | **`319.9 tok/s`**（`80.0 tok/s/user`）· **`308.3 tok/s`**（`T=0.6`, `TVD=0`） | 4-Token 共有エキスパート重複排除 (`base+=4`) ＋ 12 ノード `TreeWY` |
+| **Qwen3.8-Flash 単一ストリーム (C1)** | **散文 `134.3`** (`124.8` @ `T=0.6`) · **コード `155.0`** · **JSON `224.7 tok/s`** | 12 ノード `TreeWY` (`K=11`, 追加 VRAM 0) ＋ 512T 融合 GR+`Q8_1` |
+| **Qwen3.8-Flash 視覚 ＆ `>8K` 長文** | **視覚 `150.9 tok/s`** · **`14.3K` 長文 `138.6 tok/s`**（Warm **`45.1 ms`**） | Qwen3-VL ＋ HMMA.884 FA2 (`M>=16`) ＋ 単一項目 LRU グラフ |
+| **Zero-PCIe VRAM L1 Prefix 再利用** | **Agent `2.5K # Tools` `49.5 ms`** (`31.7×`) · **`32K` Turn-2 `200.2 ms`** (`66.9×`) | 2 スロット VRAM L1 ＋ `62%` 非対称 Dual-GPU 分割 (`99.4%` 重複) |
+| **Qwen3.8-Flash Prefill ＋ NIAH** | **`16K`: `2,556 – 2,709 tok/s`** · **`64K`: `1,724 – 1,857 tok/s`** (NIAH PASS) | 専用 `prefill_graphs` ＋ ネイティブ 512K YaRN GDN+QSA |
+| **Hy4.1 1M コンテキスト ＆ Full-HD OCR** | **`1,048,576` (1M) `100.0%` Hot MoE** · **`1920×1080` 完全一致 OCR** | `34 B/tok` プール Indexer ＋ `8.45 GB` Host-RAM KV ＋ `O(1)` Flash-MHA |
+| **Volta `sm_70` カーネル品質 ＆ QA** | **`822 / 822` `0 B Stack / 0 B Spill`** · 単体 **`25/25`** · 本番 QA **`56/56`** | 独自 CUDA 12.4 ＋ Pure Rust（警告 `0`、外部クレートゼロ） |
+| **API 互換性** | **OpenAI `/v1/chat/completions` ＋ Anthropic `/v1/messages`** | SSE ストリーミング、Tool Calling、`/tokenize`、画像 Base64/URL |
 
 ---
 
@@ -58,7 +58,18 @@
   <img src="assets/benchmarks.png" alt="QiangDong-V100 Real Silicon Benchmarks" width="100%"/>
 </div>
 
-### ワークロード別 実測データ（`Hy4.1-flash-Unbound-v1.0-IQ2_M`）
+### 1. フラッグシップ `Swift-1.5-Qwen3.8-Flash-Next` 実測データ（`512K YaRN + Qwen3-VL`）
+
+| ワークロード | 並列 | TTFT / 速度向上 | 実測スループット | 備考 |
+| :--- | :---: | ---: | ---: | :--- |
+| **散文生成（`T=0.0` / `T=0.6`, `TVD=0`）** | `C1` | — | **`134.3`** / **`124.8 tok/s`** | 12 ノード `TreeWY` 厳密無損失 |
+| **コード生成 / 構造化 JSON（`T=0.0`）** | `C1` | — | **`155.0`** / **`224.7 tok/s`** | 追加 VRAM ゼロ（`K=11`） |
+| **4 並列同時実行（`4×256`, `T=0.0` / `T=0.6`）** | `C4` | — | **`319.9`** / **`308.3 tok/s`** | **`80.0 tok/s/user`**、4-Token MoE 重複排除 |
+| **Qwen3-VL 視覚 / `14.3K` 長文デコード** | `C1` | Warm **`45.1 ms`** | **`150.9`** / **`138.6 tok/s`** | HMMA.884 FA2 (`M>=16`) |
+| **Agent `2.5K # Tools` / `32K` 継続ターン** | `C1` | **`49.5 ms`** / **`200.2 ms`** | **`31.7×`** / **`66.9×` 高速化** | Zero-PCIe VRAM L1 (`vram_l1_slots=2`) |
+| **16K / 64K Cold Prefill ＋ NIAH 検証** | `C1` | — | **`2,709`** / **`1,857 tok/s`** | 16K・64K ともに NIAH 100% PASS |
+
+### 2. `Hy4.1-flash-Unbound` 実測データ（`1M Context + Full-HD OCR`）
 
 | ワークロード | 並列 | TTFT / レイテンシ | スループット | ユーザー当たり / 備考 |
 | :--- | :---: | ---: | ---: | :--- |
@@ -93,6 +104,7 @@
 - **`3.55×` `Q8_1` クロス QPI DMA リレー**：`P2P = 0` 環境でも FP32 比 `3.55×` 軽量な `Q8_1` 形式で非同期転送し、GPU 1 は再量子化なしで直接演算します。
 - **`34 B/tok` プール Indexer ＋ 1M 自動階層 Host-RAM KV**：全 12 層 1M 分の Indexer を GPU 0 上わずか `427.8 MiB` に圧縮。128K 超では自動的に `8.45 GB` のピン留め Host-RAM へ階層化し、`O(N)` ゼロソート LUT 収集で Top-2048 ページのみを高速取得します。
 - **`O(1)` 6 MiB Volta Flash-MHA ＋ 厳密 3D `IM-RoPE`**：最大 `2048×2048`（`4,160` 視覚トークン）を省メモリ処理し、Full-HD 表組み OCR で 100% 完全一致を達成します。
+- **12 ノード `TreeWY` ＋ 4-Token MoE 重複排除 ＋ Zero-PCIe VRAM L1（`qwen4exp`）**：追加 VRAM ゼロで 12 ノード投機木検証を実現し、128-bit MoE カーネルを 4-Token 重複排除 (`base+=4`) へ拡張。512 スレッド融合 GR+`Q8_1` によりステップ当たり `241` 回のカーネル起動を削減し、2 スロット VRAM L1 により Agent 2.5K TTFT **`49.5 ms`** を達成します。
 
 ---
 
@@ -117,14 +129,19 @@
 git clone https://github.com/ZackO2o/QiangDong-V100.git
 cd QiangDong-V100
 
-# 1. 原生 sm_70 CUDA (664/664 0-Spill 監査) + Pure Rust ビルド & 19/19 テスト
+# 1. 原生 sm_70 CUDA (822/822 0-Spill 監査) + Pure Rust ビルド & 25/25 テスト
 RUSTFLAGS='-D warnings' bash scripts/build_v100.sh
 
-# 2A. 本番推奨（4 並列 × 32K = 128K HBM2 + Full-HD 視覚）
+# 2A. フラッグシップ Qwen3.8-Flash（4 並列 × 512K YaRN + Qwen3-VL + 12 ノード TreeWY）
+./target/release/qiangdong serve /path/to/Swift-Qwen3.8-Flash-Next-IQ3_S-00001-of-00002.gguf \
+  --mmproj /path/to/mmproj-Qwen3.8-Flash-Next-BF16.gguf \
+  --bind 0.0.0.0:8080 --gpus 0,1 --batch 4 --ctx 524288
+
+# 2B. Hy4.1 本番推奨（4 並列 × 32K = 128K HBM2 + Full-HD 視覚）
 ./target/release/qiangdong serve /path/to/Hy4.1-flash-Unbound-v1.0-IQ2_M-00001-of-00002.gguf \
   --bind 0.0.0.0:8080 --gpus 0,1 --batch 4 --ctx 131072
 
-# 2B. 1M コンテキストモード（1,048,576 自動 Host-RAM 階層 KV + 100% Hot MoE）
+# 2C. Hy4.1 1M コンテキストモード（1,048,576 自動 Host-RAM 階層 KV + 100% Hot MoE）
 ./target/release/qiangdong serve /path/to/Hy4.1-flash-Unbound-v1.0-IQ2_M-00001-of-00002.gguf \
   --bind 0.0.0.0:8080 --gpus 0,1 --batch 1 --ctx 1048576
 ```
