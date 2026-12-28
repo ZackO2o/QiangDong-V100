@@ -251,6 +251,10 @@ extern "C" {
     fn qd_broadcast_emb_to_h4_f32(rt: *mut QdRuntimeHandle, gpu_slot: c_int, emb: *const f32, h4_out: *mut f32, m: c_int, hc: c_int, h: c_int) -> c_int;
     fn qd_gdn_conv1d_silu(rt: *mut QdRuntimeHandle, gpu_slot: c_int, qkv_in: *const f32, conv_w: *const f32, conv_state: *mut f32, qkv_out: *mut f32, m: c_int, c: c_int, k_conv: c_int) -> c_int;
     fn qd_gdn_recurrent_step(rt: *mut QdRuntimeHandle, gpu_slot: c_int, qkv: *const f32, alpha_raw: *const f32, beta_raw: *const f32, gate_in: *const f32, ssm_a: *const f32, ssm_dt_bias: *const f32, ssm_norm_w: *const f32, ssm_state: *mut f32, out: *mut f32, m: c_int, num_heads: c_int, head_dim: c_int, qk_groups: c_int, eps: f32) -> c_int;
+    fn qd_ple_gate_norm(rt: *mut QdRuntimeHandle, gpu_slot: c_int, key_gated: *mut f32, val_in: *const f32, h4_in: *const f32, norm_key: *const f32, norm_q: *const f32, norm_conv: *const f32, normed_out: *mut f32, m: c_int, hc: c_int, h: c_int, eps: f32) -> c_int;
+    fn qd_ple_conv_add_seq(rt: *mut QdRuntimeHandle, gpu_slot: c_int, normed: *const f32, gated: *const f32, conv_w: *const f32, conv_state: *mut f32, h4: *mut f32, m: c_int, c: c_int) -> c_int;
+    fn qd_ple_conv_add_batch_graph(rt: *mut QdRuntimeHandle, gpu_slot: c_int, normed: *const f32, gated: *const f32, conv_w: *const f32, state_tbl: *const *mut c_void, snap_tbl: *const *mut c_void, snap_stride: c_int, meta: *const QdBatchStepMeta, h4: *mut f32, b: c_int, s: c_int, c: c_int) -> c_int;
+    fn qd_ple_conv_add_tree(rt: *mut QdRuntimeHandle, gpu_slot: c_int, normed: *const f32, gated: *const f32, conv_w: *const f32, conv_state: *mut f32, snap_tbl: *const *mut c_void, tmeta: *const QdTreeMeta, h4: *mut f32, m: c_int, c: c_int) -> c_int;
     fn qd_qsa_split_q_gate(rt: *mut QdRuntimeHandle, gpu_slot: c_int, q_full: *const f32, q_out: *mut f32, gate_out: *mut f32, m: c_int, n_heads: c_int, head_dim: c_int) -> c_int;
     fn qd_qsa_apply_sigmoid_gate(rt: *mut QdRuntimeHandle, gpu_slot: c_int, attn_out: *mut f32, gate: *const f32, n: c_int) -> c_int;
     fn qd_set_rope_yarn(scale: f32, orig_ctx: c_int);
@@ -856,6 +860,38 @@ impl CudaRuntime {
         { ck(unsafe { qd_gdn_recurrent_step(self.handle, gpu_slot as c_int, qkv, alpha, beta, gate, ssm_a, ssm_dt, ssm_norm, state, out, m as c_int, nh as c_int, hd as c_int, qkg as c_int, eps) }, "qd_gdn_recurrent_step") }
         #[cfg(not(feature = "cuda_linked"))]
         { let _ = (gpu_slot, qkv, alpha, beta, gate, ssm_a, ssm_dt, ssm_norm, state, out, m, nh, hd, qkg, eps); Err(QdError::Cuda(-1, "No CUDA".into())) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_gate_norm(&self, gpu_slot: usize, key_gated: *mut f32, val_in: *const f32, h4_in: *const f32, norm_key: *const f32, norm_q: *const f32, norm_conv: *const f32, normed_out: *mut f32, m: usize, hc: usize, h: usize, eps: f32) -> Result<()> {
+        #[cfg(feature = "cuda_linked")]
+        { ck(unsafe { qd_ple_gate_norm(self.handle, gpu_slot as c_int, key_gated, val_in, h4_in, norm_key, norm_q, norm_conv, normed_out, m as c_int, hc as c_int, h as c_int, eps) }, "qd_ple_gate_norm") }
+        #[cfg(not(feature = "cuda_linked"))]
+        { let _ = (gpu_slot, key_gated, val_in, h4_in, norm_key, norm_q, norm_conv, normed_out, m, hc, h, eps); Err(QdError::Cuda(-1, "No CUDA".into())) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_conv_add_seq(&self, gpu_slot: usize, normed: *const f32, gated: *const f32, conv_w: *const f32, conv_state: *mut f32, h4: *mut f32, m: usize, c: usize) -> Result<()> {
+        #[cfg(feature = "cuda_linked")]
+        { ck(unsafe { qd_ple_conv_add_seq(self.handle, gpu_slot as c_int, normed, gated, conv_w, conv_state, h4, m as c_int, c as c_int) }, "qd_ple_conv_add_seq") }
+        #[cfg(not(feature = "cuda_linked"))]
+        { let _ = (gpu_slot, normed, gated, conv_w, conv_state, h4, m, c); Err(QdError::Cuda(-1, "No CUDA".into())) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_conv_add_batch_graph(&self, gpu_slot: usize, normed: *const f32, gated: *const f32, conv_w: *const f32, state_tbl: *const *mut c_void, snap_tbl: *const *mut c_void, snap_stride: usize, meta: *const QdBatchStepMeta, h4: *mut f32, b: usize, s: usize, c: usize) -> Result<()> {
+        #[cfg(feature = "cuda_linked")]
+        { ck(unsafe { qd_ple_conv_add_batch_graph(self.handle, gpu_slot as c_int, normed, gated, conv_w, state_tbl, snap_tbl, snap_stride as c_int, meta, h4, b as c_int, s as c_int, c as c_int) }, "qd_ple_conv_add_batch_graph") }
+        #[cfg(not(feature = "cuda_linked"))]
+        { let _ = (gpu_slot, normed, gated, conv_w, state_tbl, snap_tbl, snap_stride, meta, h4, b, s, c); Err(QdError::Cuda(-1, "No CUDA".into())) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_conv_add_tree(&self, gpu_slot: usize, normed: *const f32, gated: *const f32, conv_w: *const f32, conv_state: *mut f32, snap_tbl: *const *mut c_void, tmeta: *const QdTreeMeta, h4: *mut f32, m: usize, c: usize) -> Result<()> {
+        #[cfg(feature = "cuda_linked")]
+        { ck(unsafe { qd_ple_conv_add_tree(self.handle, gpu_slot as c_int, normed, gated, conv_w, conv_state, snap_tbl, tmeta, h4, m as c_int, c as c_int) }, "qd_ple_conv_add_tree") }
+        #[cfg(not(feature = "cuda_linked"))]
+        { let _ = (gpu_slot, normed, gated, conv_w, conv_state, snap_tbl, tmeta, h4, m, c); Err(QdError::Cuda(-1, "No CUDA".into())) }
     }
 
     pub fn qsa_split_q_gate(&self, gpu_slot: usize, q_full: *const f32, q_out: *mut f32, gate_out: *mut f32, m: usize, nh: usize, hd: usize) -> Result<()> {

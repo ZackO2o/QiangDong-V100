@@ -1065,9 +1065,24 @@ fn qwen_resolve_effort(req: &JsonValue) -> String {
         .to_ascii_lowercase();
     match raw.as_str() {
         "minimal" => "low".into(),
+        "high" | "default" => "medium".into(),
         "max" => "xhigh".into(),
         _ => raw,
     }
+}
+
+fn qwen_thinking_budget(explicit_tb: usize, max_tokens: usize, long_artifact: bool) -> usize {
+    if explicit_tb > 0 {
+        return qd_spec::clamp_thinking_budget(explicit_tb, max_tokens);
+    }
+    if max_tokens <= 4 {
+        return 1;
+    }
+    if long_artifact && max_tokens <= 4096 {
+        return max_tokens.saturating_sub(2048).min(1536).max(256);
+    }
+    let reserve = (max_tokens / 10).clamp(64, 512).min(max_tokens - 1);
+    max_tokens.saturating_sub(reserve).max(1)
 }
 
 fn qwen_inject_no_tools_runtime_note(msgs: &mut Vec<(String, String)>, explicit_empty_tools: bool) {
@@ -1368,7 +1383,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) 
     if !enable_thinking {
         params.thinking_budget = 0;
     } else {
-        params.thinking_budget = resolve_hy41_thinking_budget_ex(explicit_tb, params.max_tokens, &effort_str, long_artifact);
+        params.thinking_budget = qwen_thinking_budget(explicit_tb, params.max_tokens, long_artifact);
     }
 
     // Instant fast-400 reject on multi-MB over-context text prompts (avoids multi-second BPE)
@@ -1736,7 +1751,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &ServerH
     if !enable_thinking {
         params.thinking_budget = 0;
     } else {
-        params.thinking_budget = resolve_hy41_thinking_budget_ex(explicit_tb, params.max_tokens, &effort_str, long_artifact);
+        params.thinking_budget = qwen_thinking_budget(explicit_tb, params.max_tokens, long_artifact);
     }
 
     // Inject Qwen3.8 reasoning_effort instruction & # Tools system prompt (or no-tools safety note)

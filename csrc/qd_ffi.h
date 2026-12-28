@@ -1468,6 +1468,31 @@ int qd_sample_batch_gumbel_readback(
     int M, uint32_t* out_idxs_host
 );
 
+// Qwen4Exp Layer-1 PLE (Per-Layer N-Gram Embedding Gate + Norm + Dilated Conv1D + Residual Add)
+int qd_ple_gate_norm(
+    QdRuntimeHandle* rt, int gpu_slot,
+    float* key_gated, const float* val_in, const float* h4_in,
+    const float* norm_key, const float* norm_q, const float* norm_conv,
+    float* normed_out, int M, int hc, int H, float eps
+);
+int qd_ple_conv_add_seq(
+    QdRuntimeHandle* rt, int gpu_slot,
+    const float* normed, const float* gated, const float* conv_w,
+    float* conv_state, float* h4, int M, int C
+);
+int qd_ple_conv_add_batch_graph(
+    QdRuntimeHandle* rt, int gpu_slot,
+    const float* normed, const float* gated, const float* conv_w,
+    void* const* state_tbl, void* const* snap_tbl, int snap_stride,
+    const QdBatchStepMeta* meta, float* h4, int B, int S, int C
+);
+int qd_ple_conv_add_tree(
+    QdRuntimeHandle* rt, int gpu_slot,
+    const float* normed, const float* gated, const float* conv_w,
+    float* conv_state, void* const* snap_tbl, const QdTreeMeta* tmeta,
+    float* h4, int M, int C
+);
+
 #ifdef __cplusplus
 }
 #endif

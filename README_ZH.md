@@ -8,11 +8,11 @@
 
 **Volta 永不为奴！百分百原创纯 Rust（零第三方 Crate）+ 原生 `sm_70` CUDA 双卡 Tesla V100 旗舰推理引擎**
 
-*C4 四路并发 321.7 tok/s · C1 JSON 241.4 / 代码 174.9 / 散文 134.5 tok/s · Agent 46.9 ms · 1M 上下文 · 100.0% 热专家 · 793 / 793 零溢出 SASS*
+*C4 四路并发 321.7 tok/s · C1 JSON 241.4 / 代码 174.9 / 散文 134.5 tok/s · Agent 46.9 ms · 24.9K 2,706.5 / 60K 2,331.1 tok/s Prefill · 1M 上下文 · 100.0% 热专家 · 794 / 794 零溢出 SASS*
 
 <p>
   <a href="https://github.com/ZackO2o/QiangDong-V100/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/Release-v1.0.0-F5B700?style=for-the-badge&logo=github" alt="Release v1.0.0"/></a>
-  <img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20(793%2F793%200--Spill)-00E5FF?style=for-the-badge&logo=nvidia&logoColor=000" alt="Volta sm_70"/>
+  <img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20(794%2F794%200--Spill)-00E5FF?style=for-the-badge&logo=nvidia&logoColor=000" alt="Volta sm_70"/>
   <img src="https://img.shields.io/badge/Rust-零外部依赖%20Zero%20Crates-F97316?style=for-the-badge&logo=rust&logoColor=fff" alt="Pure Rust"/>
   <img src="https://img.shields.io/badge/Context-512K%20%2F%201M%20原生-10B981?style=for-the-badge" alt="512K / 1M Context"/>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-A855F7?style=for-the-badge" alt="MIT + NO CLAUDE License"/></a>
@@ -33,7 +33,7 @@
 >
 > **我们偏不信邪——直接从零行手搓了一整套裸金属推理引擎！**
 >
-> **QiangDong-V100 `v1.0.0`** 把一台老旧双路 X99 主板上的 **两张高性价比 Tesla V100 PCIe 32GB**，直接压榨成了极简轻量化、原生支持 **`Swift-1.5-Qwen3.8-Flash-Next` + `Hy4.1` 双架构** 的生产级 AI 算力怪兽：四路并发飙至 **`321.7 tok/s`（人均 `80.4 tok/s`）**、单路 **JSON `241.4` / 代码 `174.9` / 散文 `134.5 tok/s`**、Agent 2.5K 工具新会话首字仅 **`46.9 ms`**、支持 **1,048,576（1M）超长上下文** 与 **1920×1080 全高清视觉 OCR**，纯 Rust **零第三方 Crate、零死封装、零警告**，**`793 / 793` 个全活用 Volta `sm_70` 内核全部通过 `0 bytes stack / 0 bytes register spill` 严格 SASS 审计！**
+> **QiangDong-V100 `v1.0.0`** 把一台老旧双路 X99 主板上的 **两张高性价比 Tesla V100 PCIe 32GB**，直接压榨成了极简轻量化、原生支持 **`Swift-1.5-Qwen3.8-Flash-Next` + `Hy4.1` 双架构** 的生产级 AI 算力怪兽：四路并发飙至 **`321.7 tok/s`（人均 `80.4 tok/s`）**、单路 **JSON `241.4` / 代码 `174.9` / 散文 `134.5 tok/s`**、Agent 2.5K 工具新会话首字仅 **`46.9 ms`**、支持 **1,048,576（1M）超长上下文** 与 **1920×1080 全高清视觉 OCR**，纯 Rust **零第三方 Crate、零死封装、零警告**，**`794 / 794` 个全活用 Volta `sm_70` 内核全部通过 `0 bytes stack / 0 bytes register spill` 严格 SASS 审计！**
 
 ---
 
@@ -45,9 +45,9 @@
 | **Qwen3.8-Flash 单路无损解码 (C1)** | **散文 `134.5`** · **代码 `174.9`**（LRU `166.8`）· **JSON `241.4 tok/s`** | 12 节点 `TreeWY`（`K=11` 零新增显存）+ 512 线程融合 GR+`Q8_1` |
 | **Qwen3.8-Flash 视觉与 `>8K` 长文** | **视觉 `150.9 tok/s`** · **`14.3K` 长文 `140.1 tok/s`**（热复用 **`45.0 ms`**） | Qwen3-VL + HMMA.884 FA2 (`M>=16`) + 单项 LRU CUDA Graph |
 | **零 PCIe 显存 L1 前缀缓存** | **Agent `2.5K # Tools` `46.9 ms`** (`40.5×`) · **`32K` 多轮 `200.2 ms`** (`66.9×`) | 2 槽 VRAM L1 缓存 + `62%` 双卡非对称 Prefill (`99.4%` 重叠) |
-| **Qwen3.8-Flash 冷 Prefill + NIAH** | **`16K`: `2,725.9 tok/s`** · **`64K`: `2,200.0 tok/s`** (NIAH 100% PASS) | 独立 `prefill_graphs` + 原生 512K YaRN GDN+QSA |
+| **Qwen3.8-Flash 冷 Prefill + NIAH** | **`24.9K`: `2,706.5 tok/s`** · **`60K`: `2,331.1 tok/s`** · **`132K`: `1,368.6 tok/s`** (NIAH 100%) | 单 KV 头 cuBLAS `qb=1024 kv=2048` 跳过重缩放 + Layer-1 PLE + 精确 `YaRN=1.00x` |
 | **Hy4.1 1M 百万上下文与 1080P OCR** | **`1,048,576` (1M) `100.0%` 全热专家** · **`1920×1080` 逐字零误差 OCR** | `34 B/tok` 池化 Indexer + `8.45 GB` 主机内存 KV + `O(1)` Flash-MHA |
-| **Volta `sm_70` 内核品质与长稳** | **`793 / 793` 全零溢出 (`0 Spill`)** · **`25/25`** 单测 · **50 轮压测零泄漏** | 原生 CUDA 12.4 + 纯 Rust（零外部依赖，零死代码，`0` 警告） |
+| **Volta `sm_70` 内核品质与长稳** | **`794 / 794` 全零溢出 (`0 Spill`)** · **`25/25`** 单测 · **50 轮压测零泄漏** | 原生 CUDA 12.4 + 纯 Rust（零外部依赖，零死代码，`0` 警告） |
 | **生产级 API 协议兼容** | **OpenAI `/v1/chat/completions` + Anthropic `/v1/messages`** | SSE 流式、并发工具调用、`/tokenize`、视觉 Base64/URL、思考防截断 |
 
 ---
@@ -72,7 +72,7 @@
 | **单路 `>8K` 长上下文解码（`14.3K`）** | `C1` | `14,300 tok` | 热复用 **`45.0 ms`** | **`140.1 tok/s`** | HMMA.884 FA2 门槛下探至 `M >= 16` |
 | **Agent `2.5K # Tools` 新会话首字** | `C1` | `2,500 tok` | **`46.9 ms`** (`32.9 ms` P2) | **`40.5×` 提速** | 零 PCIe 显存 L1（`vram_l1_slots=2`） |
 | **32K 多轮追问首字（去 `<think>` 历史）** | `C1` | `32,768 tok` | **`200.2 ms`**（峰值 `199.9 ms`） | **`66.9×` 提速** | 精确不变边界前缀零重算命中 |
-| **16K / 64K 冷 Prefill + 大海捞针 NIAH** | `C1` | `16K` / `64K` | — | **`2,725.9` / `2,200.0 tok/s`** | 100% 精准召回 (`ALPHA-VOLTA-91827`, `OMEGA-HBM2-55401`) |
+| **24.9K / 60K / 132K 冷 Prefill + NIAH** | `C1` | `24.9K` / `60K` / `132K` | — | **`2,706.5` / `2,331.1` / `1,368.6 tok/s`** | 100% 精准召回 (`ALPHA-73921`, `OMEGA-48295`) · PLE=1L + `YaRN=1.00x` |
 
 ### 2. `Hy4.1-flash-Unbound` — C1 单路与 C2 / C4 多路并发实测（`4×32K = 128K`）
 
@@ -176,7 +176,7 @@ cd QiangDong-V100
 # 可选：针对双路 X99 + 双 V100 做底层 PCIe 4096B 与核频调优
 sudo bash scripts/hw_tune_x99.sh
 
-# 一键编译：原生 sm_70 CUDA + 793/793 零溢出 SASS 强审计 + 纯 Rust 零警告 + 25/25 单测
+# 一键编译：原生 sm_70 CUDA + 794/794 零溢出 SASS 强审计 + 纯 Rust 零警告 + 25/25 单测
 RUSTFLAGS='-D warnings' bash scripts/build_v100.sh
 ```
 
