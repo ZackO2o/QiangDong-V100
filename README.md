@@ -45,7 +45,7 @@
 | **Qwen3.8-Flash C1 Single-Stream** | **Prose `134.3`** (`124.8` @ `T=0.6`) · **Code `155.0`** · **JSON `224.7 tok/s`** | 12-Node `TreeWY` (`K=11`, 0 extra VRAM) + 512T Fused GR+`Q8_1` |
 | **Qwen3.8-Flash Vision & `>8K` Long-Ctx** | **Vision `150.9 tok/s`** · **`14.3K` Ctx `138.6 tok/s`** (Warm **`45.1 ms`**) | Qwen3-VL + HMMA.884 FA2 (`M>=16`) + Single-Entry LRU Graphs |
 | **Zero-PCIe VRAM L1 Prefix Reuse** | **Agent `2.5K # Tools` `49.5 ms`** (`31.7×`) · **`32K` Turn-2 `200.2 ms`** (`66.9×`) | 2-Slot VRAM L1 Cache + `62%` Asymmetric Split (`99.4%` overlap) |
-| **Qwen3.8-Flash Cold Prefill + NIAH** | **`16K`: `2,556 – 2,709 tok/s`** · **`64K`: `1,724 – 1,857 tok/s`** (100% NIAH PASS) | Dedicated `prefill_graphs` + Native 512K YaRN GDN+QSA |
+| **Qwen3.8-Flash Cold Prefill + NIAH** | **`16K`: `2,714.7 tok/s`** · **`64K`: `2,197.9 tok/s`** (100% NIAH PASS) | Dedicated `prefill_graphs` + Native 512K YaRN GDN+QSA |
 | **Hy4.1 1M Context & Full-HD Vision** | **`1,048,576` (1M) `100.0%` Hot MoE** · **`1920×1080` `100%` Verbatim OCR** | `34 B/tok` Pooled Indexer + `8.45 GB` Host-RAM KV + `O(1)` Flash-MHA |
 | **Volta `sm_70` Kernel Craft & QA** | **`822 / 822` `0 B Stack / 0 B Spill`** · **`25/25`** Unit · **`56/56`** Live QA | Clean-room CUDA 12.4 + Pure Rust (`0` external crates, `0` warnings) |
 | **API Compatibility** | **OpenAI `/v1/chat/completions` + Anthropic `/v1/messages`** | Live SSE, Native Tool Calls, `/tokenize`, Vision Base64/URL, Thinking Guard |
@@ -72,7 +72,7 @@
 | **C1 `>8K` Long-Context Decode (`14.3K`)** | `C1` | `14,300 tok` | Warm **`45.1 ms`** | **`138.6 tok/s`** | HMMA.884 FA2 (`M >= 16`) |
 | **Agent `2.5K # Tools` New-Session TTFT** | `C1` | `2,500 tok` | **`49.5 ms`** (`32.9 ms` P2) | **`31.7×` Faster** | Zero-PCIe VRAM L1 (`vram_l1_slots=2`) |
 | **32K Multi-Turn Follow-up (`<think>` strip)** | `C1` | `32,768 tok` | **`200.2 ms`** (`199.9 ms` peak) | **`66.9×` Faster** | Exact invariant prefix boundary reuse |
-| **16K & 64K Cold Prefill + NIAH Recall** | `C1` | `16K` / `64K` | — | **`2,709` / `1,857 tok/s`** | 100% NIAH (`ALPHA-VOLTA-91827`, `OMEGA-HBM2-55401`) |
+| **16K & 64K Cold Prefill + NIAH Recall** | `C1` | `16K` / `64K` | — | **`2,714.7` / `2,197.9 tok/s`** | 100% NIAH (`ALPHA-VOLTA-91827`, `OMEGA-HBM2-55401`) |
 
 ### 2. `Hy4.1-flash-Unbound` — Single-Stream (C1) & Multi-User Concurrency (C2 / C4) (`4×32K`)
 
@@ -184,7 +184,7 @@ RUSTFLAGS='-D warnings' bash scripts/build_v100.sh
 
 ```bash
 # Mode A (Flagship Qwen3.8-Flash): 4-User Concurrent x 512K YaRN + Qwen3-VL Vision + 12-Node TreeWY
-# Peak 319.9 tok/s C4 / 224.7 JSON / 155.0 Code / 134.3 Prose / 49.5 ms Agent TTFT / 2,709 tok/s Prefill
+# Peak 319.9 tok/s C4 / 224.7 JSON / 155.0 Code / 134.3 Prose / 49.5 ms Agent TTFT / 2,714.7 tok/s Prefill
 ./target/release/qiangdong serve \
   /data/models/swift15-iq3s/Swift-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf \
   --mmproj /data/models/qwen38-flash-next/mmproj-Qwen3.8-Flash-Next-BF16.gguf \

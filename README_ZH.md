@@ -45,7 +45,7 @@
 | **Qwen3.8-Flash 单路无损解码 (C1)** | **散文 `134.3`**（`T=0.6` `124.8`）· **代码 `155.0`** · **JSON `224.7 tok/s`** | 12 节点 `TreeWY`（`K=11` 零新增显存）+ 512 线程融合 GR+`Q8_1` |
 | **Qwen3.8-Flash 视觉与 `>8K` 长文** | **视觉 `150.9 tok/s`** · **`14.3K` 长文 `138.6 tok/s`**（热复用 **`45.1 ms`**） | Qwen3-VL + HMMA.884 FA2 (`M>=16`) + 单项 LRU CUDA Graph |
 | **零 PCIe 显存 L1 前缀缓存** | **Agent `2.5K # Tools` `49.5 ms`** (`31.7×`) · **`32K` 多轮 `200.2 ms`** (`66.9×`) | 2 槽 VRAM L1 缓存 + `62%` 双卡非对称 Prefill (`99.4%` 重叠) |
-| **Qwen3.8-Flash 冷 Prefill + NIAH** | **`16K`: `2,556 – 2,709 tok/s`** · **`64K`: `1,724 – 1,857 tok/s`** (NIAH 100% PASS) | 独立 `prefill_graphs` + 原生 512K YaRN GDN+QSA |
+| **Qwen3.8-Flash 冷 Prefill + NIAH** | **`16K`: `2,714.7 tok/s`** · **`64K`: `2,197.9 tok/s`** (NIAH 100% PASS) | 独立 `prefill_graphs` + 原生 512K YaRN GDN+QSA |
 | **Hy4.1 1M 百万上下文与 1080P OCR** | **`1,048,576` (1M) `100.0%` 全热专家** · **`1920×1080` 逐字零误差 OCR** | `34 B/tok` 池化 Indexer + `8.45 GB` 主机内存 KV + `O(1)` Flash-MHA |
 | **Volta `sm_70` 内核品质与 QA** | **`822 / 822` 全零溢出 (`0 Spill`)** · **`25/25`** 单测 · **`56/56`** 生产 QA | 原生 CUDA 12.4 + 纯 Rust（零外部依赖，`0` 编译警告） |
 | **生产级 API 协议兼容** | **OpenAI `/v1/chat/completions` + Anthropic `/v1/messages`** | SSE 流式、并发工具调用、`/tokenize`、视觉 Base64/URL、思考防截断 |
@@ -72,7 +72,7 @@
 | **单路 `>8K` 长上下文解码（`14.3K`）** | `C1` | `14,300 tok` | 热复用 **`45.1 ms`** | **`138.6 tok/s`** | HMMA.884 FA2 门槛下探至 `M >= 16` |
 | **Agent `2.5K # Tools` 新会话首字** | `C1` | `2,500 tok` | **`49.5 ms`** (`32.9 ms` P2) | **`31.7×` 提速** | 零 PCIe 显存 L1（`vram_l1_slots=2`） |
 | **32K 多轮追问首字（去 `<think>` 历史）** | `C1` | `32,768 tok` | **`200.2 ms`**（峰值 `199.9 ms`） | **`66.9×` 提速** | 精确不变边界前缀零重算命中 |
-| **16K / 64K 冷 Prefill + 大海捞针 NIAH** | `C1` | `16K` / `64K` | — | **`2,709` / `1,857 tok/s`** | 100% 精准召回 (`ALPHA-VOLTA-91827`, `OMEGA-HBM2-55401`) |
+| **16K / 64K 冷 Prefill + 大海捞针 NIAH** | `C1` | `16K` / `64K` | — | **`2,714.7` / `2,197.9 tok/s`** | 100% 精准召回 (`ALPHA-VOLTA-91827`, `OMEGA-HBM2-55401`) |
 
 ### 2. `Hy4.1-flash-Unbound` — C1 单路与 C2 / C4 多路并发实测（`4×32K = 128K`）
 
@@ -184,7 +184,7 @@ RUSTFLAGS='-D warnings' bash scripts/build_v100.sh
 
 ```bash
 # 模式 A（旗舰 Qwen3.8-Flash）：4 路并发 × 512K YaRN + Qwen3-VL 视觉 + 12 节点 TreeWY
-# C4 峰值 319.9 tok/s / JSON 224.7 / 代码 155.0 / 散文 134.3 / Agent 2.5K 49.5 ms / Prefill 2,709 tok/s
+# C4 峰值 319.9 tok/s / JSON 224.7 / 代码 155.0 / 散文 134.3 / Agent 2.5K 49.5 ms / Prefill 2,714.7 tok/s
 ./target/release/qiangdong serve \
   /data/models/swift15-iq3s/Swift-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf \
   --mmproj /data/models/qwen38-flash-next/mmproj-Qwen3.8-Flash-Next-BF16.gguf \

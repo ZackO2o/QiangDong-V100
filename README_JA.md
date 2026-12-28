@@ -45,7 +45,7 @@
 | **Qwen3.8-Flash 単一ストリーム (C1)** | **散文 `134.3`** (`124.8` @ `T=0.6`) · **コード `155.0`** · **JSON `224.7 tok/s`** | 12 ノード `TreeWY` (`K=11`, 追加 VRAM 0) ＋ 512T 融合 GR+`Q8_1` |
 | **Qwen3.8-Flash 視覚 ＆ `>8K` 長文** | **視覚 `150.9 tok/s`** · **`14.3K` 長文 `138.6 tok/s`**（Warm **`45.1 ms`**） | Qwen3-VL ＋ HMMA.884 FA2 (`M>=16`) ＋ 単一項目 LRU グラフ |
 | **Zero-PCIe VRAM L1 Prefix 再利用** | **Agent `2.5K # Tools` `49.5 ms`** (`31.7×`) · **`32K` Turn-2 `200.2 ms`** (`66.9×`) | 2 スロット VRAM L1 ＋ `62%` 非対称 Dual-GPU 分割 (`99.4%` 重複) |
-| **Qwen3.8-Flash Prefill ＋ NIAH** | **`16K`: `2,556 – 2,709 tok/s`** · **`64K`: `1,724 – 1,857 tok/s`** (NIAH PASS) | 専用 `prefill_graphs` ＋ ネイティブ 512K YaRN GDN+QSA |
+| **Qwen3.8-Flash Prefill ＋ NIAH** | **`16K`: `2,714.7 tok/s`** · **`64K`: `2,197.9 tok/s`** (NIAH PASS) | 専用 `prefill_graphs` ＋ ネイティブ 512K YaRN GDN+QSA |
 | **Hy4.1 1M コンテキスト ＆ Full-HD OCR** | **`1,048,576` (1M) `100.0%` Hot MoE** · **`1920×1080` 完全一致 OCR** | `34 B/tok` プール Indexer ＋ `8.45 GB` Host-RAM KV ＋ `O(1)` Flash-MHA |
 | **Volta `sm_70` カーネル品質 ＆ QA** | **`822 / 822` `0 B Stack / 0 B Spill`** · 単体 **`25/25`** · 本番 QA **`56/56`** | 独自 CUDA 12.4 ＋ Pure Rust（警告 `0`、外部クレートゼロ） |
 | **API 互換性** | **OpenAI `/v1/chat/completions` ＋ Anthropic `/v1/messages`** | SSE ストリーミング、Tool Calling、`/tokenize`、画像 Base64/URL |
@@ -67,7 +67,7 @@
 | **4 並列同時実行（`4×256`, `T=0.0` / `T=0.6`）** | `C4` | — | **`319.9`** / **`308.3 tok/s`** | **`80.0 tok/s/user`**、4-Token MoE 重複排除 |
 | **Qwen3-VL 視覚 / `14.3K` 長文デコード** | `C1` | Warm **`45.1 ms`** | **`150.9`** / **`138.6 tok/s`** | HMMA.884 FA2 (`M>=16`) |
 | **Agent `2.5K # Tools` / `32K` 継続ターン** | `C1` | **`49.5 ms`** / **`200.2 ms`** | **`31.7×`** / **`66.9×` 高速化** | Zero-PCIe VRAM L1 (`vram_l1_slots=2`) |
-| **16K / 64K Cold Prefill ＋ NIAH 検証** | `C1` | — | **`2,709`** / **`1,857 tok/s`** | 16K・64K ともに NIAH 100% PASS |
+| **16K / 64K Cold Prefill ＋ NIAH 検証** | `C1` | — | **`2,714.7`** / **`2,197.9 tok/s`** | 16K・64K ともに NIAH 100% PASS |
 
 ### 2. `Hy4.1-flash-Unbound` 実測データ（`1M Context + Full-HD OCR`）
 

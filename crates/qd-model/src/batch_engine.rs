@@ -5269,17 +5269,20 @@ impl PipelineBatchEngine {
                     if ft != next_tok { forced_override = true; }
                     next_tok = ft;
                 }
-                // Newline-aligned graceful thinking budget: never slice a number or equation mid-line!
-                // Wait up to +16 tokens for a newline (`\n`) before closing `</think>\n\n`.
+                // Newline & code-fence aligned graceful thinking budget: never slice a number or open code block mid-line!
+                // Wait up to +16 tokens for `\n` (or +48 tokens if inside an unclosed ``` code fence).
                 if sl.guard.in_think
                     && sl.orig_think_budget > 0
                     && sl.guard.think_tokens + 1 >= sl.guard.think_budget
-                    && sl.guard.think_budget < sl.orig_think_budget + 16
                     && sl.generated + 24 < sl.params.max_tokens
                 {
-                    let b = tokenizer.decode_token_bytes(next_tok);
-                    if !b.contains(&b'\n') {
-                        sl.guard.think_budget += 1;
+                    let in_open_fence = sl.full_text.matches("```").count() % 2 == 1;
+                    let max_grace = if in_open_fence { 48 } else { 16 };
+                    if sl.guard.think_budget < sl.orig_think_budget + max_grace {
+                        let b = tokenizer.decode_token_bytes(next_tok);
+                        if in_open_fence || !b.contains(&b'\n') {
+                            sl.guard.think_budget += 1;
+                        }
                     }
                 }
                 match sl.guard.observe(next_tok) {
@@ -5653,12 +5656,15 @@ impl PipelineBatchEngine {
                 if sl.guard.in_think
                     && sl.orig_think_budget > 0
                     && sl.guard.think_tokens + 1 >= sl.guard.think_budget
-                    && sl.guard.think_budget < sl.orig_think_budget + 16
                     && sl.generated + 24 < sl.params.max_tokens
                 {
-                    let b = self.tokenizer.decode_token_bytes(next_tok);
-                    if !b.contains(&b'\n') {
-                        sl.guard.think_budget += 1;
+                    let in_open_fence = sl.full_text.matches("```").count() % 2 == 1;
+                    let max_grace = if in_open_fence { 48 } else { 16 };
+                    if sl.guard.think_budget < sl.orig_think_budget + max_grace {
+                        let b = self.tokenizer.decode_token_bytes(next_tok);
+                        if in_open_fence || !b.contains(&b'\n') {
+                            sl.guard.think_budget += 1;
+                        }
                     }
                 }
                 match sl.guard.observe(next_tok) {
@@ -5908,12 +5914,15 @@ impl PipelineBatchEngine {
             if sl.guard.in_think
                 && sl.orig_think_budget > 0
                 && sl.guard.think_tokens + 1 >= sl.guard.think_budget
-                && sl.guard.think_budget < sl.orig_think_budget + 16
                 && sl.generated + 24 < sl.params.max_tokens
             {
-                let b = self.tokenizer.decode_token_bytes(next_tok);
-                if !b.contains(&b'\n') {
-                    sl.guard.think_budget += 1;
+                let in_open_fence = sl.full_text.matches("```").count() % 2 == 1;
+                let max_grace = if in_open_fence { 48 } else { 16 };
+                if sl.guard.think_budget < sl.orig_think_budget + max_grace {
+                    let b = self.tokenizer.decode_token_bytes(next_tok);
+                    if in_open_fence || !b.contains(&b'\n') {
+                        sl.guard.think_budget += 1;
+                    }
                 }
             }
             match sl.guard.observe(next_tok) {

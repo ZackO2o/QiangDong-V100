@@ -42,6 +42,7 @@ done
 echo "  -> csrc/qd_cpu_moe.cpp (24-core AVX2+FMA3+F16C OpenMP)"
 "$HOST_CXX" -O3 -std=c++17 -fPIC -mavx2 -mfma -mf16c -fopenmp -Icsrc -c csrc/qd_cpu_moe.cpp -o target/cuda_obj/qd_cpu_moe.o
 
+rm -f target/libqd_cuda.a
 ar rcs target/libqd_cuda.a target/cuda_obj/*.o
 echo "  [OK] Built target/libqd_cuda.a"
 
@@ -54,6 +55,7 @@ export CUDA_LIB_DIR="${CUDA_LIB_DIR:-/usr/lib/x86_64-linux-gnu}"
 if [ -d /usr/local/cuda/lib64 ]; then
     export CUDA_LIB_DIR="/usr/local/cuda/lib64"
 fi
+export RUSTFLAGS="${RUSTFLAGS:--D warnings}"
 cargo build --release --workspace
 
 echo "=== [4/4] Running Workspace Unit Tests ==="

@@ -583,10 +583,10 @@ impl ThinkingGuard {
         if self.in_think {
             self.think_tokens += 1;
             let hit_budget = self.think_budget > 0 && self.think_tokens >= self.think_budget;
-            // In-think multi-period repetition breaker: 3x repeat of 8..128 tokens (or 5x repeat of 5..7 tokens)
-            // cleanly exits infinite thinking loops (including long paragraph self-doubt loops!) without false-triggering.
-            let hit_think_loop = self.has_consecutive_repeat(8, 128, 3)
-                || self.has_consecutive_repeat(5, 7, 5);
+            // In-think multi-period repetition breaker: 4x repeat of 12..128 tokens (or 6x repeat of 5..11 tokens)
+            // cleanly exits infinite thinking loops without false-triggering on 2-3x iterative code drafting.
+            let hit_think_loop = self.has_consecutive_repeat(12, 128, 4)
+                || self.has_consecutive_repeat(5, 11, 6);
             if hit_budget || hit_think_loop {
                 if let Some(end_id) = self.think_end_id {
                     self.in_think = false;
@@ -2165,21 +2165,22 @@ mod tests {
         assert_eq!(resolve_hy41_thinking_budget(0, 8192, "high"), 6656);
         assert_eq!(resolve_hy41_thinking_budget_ex(0, 4096, "high", true), 1024);
 
-        // In-think 10-token loop triggers ForceCloseThink on 3rd repetition!
+        // In-think 12-token loop: 3 repetitions (e.g. iterative code drafts) must NOT false-trigger;
+        // 4th consecutive repetition triggers ForceCloseThink cleanly!
         let mut tg = ThinkingGuard::new_active(true, 1000, 16, Some(120_029), Some(120_030));
-        let pattern: Vec<u32> = (500..510).collect();
+        let pattern: Vec<u32> = (500..512).collect();
         let mut fired = None;
-        for _ in 0..3 {
+        for rep in 0..4 {
             for &tok in &pattern {
                 let act = tg.observe(tok);
                 if act != GuardAction::Continue {
-                    fired = Some(act);
+                    fired = Some((rep, act));
                     break;
                 }
             }
             if fired.is_some() { break; }
         }
-        assert_eq!(fired, Some(GuardAction::ForceCloseThink(120_030)));
+        assert_eq!(fired, Some((3, GuardAction::ForceCloseThink(120_030))));
         assert!(!tg.in_think);
 
         // Answer-phase 75-token paragraph loop triggers ForceStopLoop on 3rd repetition!
