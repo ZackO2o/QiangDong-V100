@@ -143,6 +143,17 @@ pub fn run_batch_server(mut engine: PipelineBatchEngine, bind_addr: &str) -> std
     Ok(())
 }
 
+static SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn next_request_seed() -> u64 {
+    let c = SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+    let mut x = ns ^ c.wrapping_mul(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    (x ^ (x >> 31)) | 1
+}
+
 fn json_err(msg: &str) -> String {
     let mut obj = BTreeMap::new();
     obj.insert("error".into(), JsonValue::String(msg.to_string()));
@@ -164,6 +175,7 @@ fn is_http_token_byte(b: u8) -> bool {
 struct ParsedHeaders {
     content_len: Option<usize>,
     is_chunked: bool,
+    expect_continue: bool,
 }
 
 /// Strict RFC 9112 header parser (WenFeng PR #11 #26):
@@ -175,6 +187,7 @@ fn parse_headers_rfc9112<R: BufRead>(reader: &mut R) -> Result<ParsedHeaders, (u
     let mut content_len: Option<usize> = None;
     let mut has_te = false;
     let mut is_chunked = false;
+    let mut expect_continue = false;
     let mut header_count = 0usize;
     let mut header_bytes = 0usize;
 
@@ -227,13 +240,15 @@ fn parse_headers_rfc9112<R: BufRead>(reader: &mut R) -> Result<ParsedHeaders, (u
             } else {
                 return Err((400, "Unsupported Transfer-Encoding"));
             }
+        } else if kl == "expect" && vt.eq_ignore_ascii_case("100-continue") {
+            expect_continue = true;
         }
     }
 
     if content_len.is_some() && has_te {
         return Err((400, "Conflicting Content-Length and Transfer-Encoding"));
     }
-    Ok(ParsedHeaders { content_len, is_chunked })
+    Ok(ParsedHeaders { content_len, is_chunked, expect_continue })
 }
 
 /// Strict RFC 9112 §7.1 chunked body decoder with trailer syntax validation.
@@ -307,12 +322,19 @@ fn handle_conn(mut stream: TcpStream, h: Arc<ServerHandle>) -> std::io::Result<(
         return write_json(&mut stream, 400, &json_err("Malformed HTTP request"));
     }
     let method = parts[0];
-    let path = parts[1].split('?').next().unwrap_or(parts[1]);
+    let raw_path = parts[1].split('?').next().unwrap_or(parts[1]);
+    let path = if raw_path.len() > 1 { raw_path.trim_end_matches('/') } else { raw_path };
 
     let hdrs = match parse_headers_rfc9112(&mut reader) {
         Ok(ph) => ph,
         Err((code, msg)) => return write_json(&mut stream, code, &json_err(msg)),
     };
+
+    // Eliminate 1000ms `curl` Expect: 100-continue stall on >1 KiB POST payloads
+    if hdrs.expect_continue {
+        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = stream.flush();
+    }
 
     let body = if hdrs.is_chunked {
         match read_chunked_body(&mut reader) {
@@ -332,7 +354,7 @@ fn handle_conn(mut stream: TcpStream, h: Arc<ServerHandle>) -> std::io::Result<(
     let body_str = String::from_utf8_lossy(&body);
 
     match (method, path) {
-        ("GET", "/health") => {
+        ("GET", "/") | ("GET", "/health") => {
             let cv = f32::from_bits(h.cv_scale_bits.load(Ordering::Relaxed));
             let resp = format!(
                 r#"{{"status":"ok","engine":"QiangDong-v1.0.0","version":"1.0.0","model":{},"max_slots":{},"max_ctx":{},"slot_concurrent_limit":{},"vision_enabled":{},"split_layer":{},"mtp_k":{},"hot_expert_pct":{:.1},"control_vector_scale":{:.2}}}"#,
@@ -352,7 +374,7 @@ fn handle_conn(mut stream: TcpStream, h: Arc<ServerHandle>) -> std::io::Result<(
             stream.write_all(resp.as_bytes())?;
             stream.flush()
         }
-        ("GET", "/v1/models") => {
+        ("GET", "/v1/models") | ("GET", "/models") => {
             let cv = f32::from_bits(h.cv_scale_bits.load(Ordering::Relaxed));
             let base_id = JsonValue::String(h.model_name.clone()).to_json_string();
             let resp = if cv != 0.0 {
@@ -377,8 +399,15 @@ fn handle_conn(mut stream: TcpStream, h: Arc<ServerHandle>) -> std::io::Result<(
             h.cv_scale_bits.store(scale.to_bits(), Ordering::Relaxed);
             write_json(&mut stream, 200, &format!(r#"{{"ok":true,"control_vector_scale":{:.3}}}"#, scale))
         }
-        ("POST", "/v1/chat/completions") => handle_openai_chat(&mut stream, &body_str, &h),
-        ("POST", "/v1/messages") => handle_anthropic_messages(&mut stream, &body_str, &h),
+        ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => handle_openai_chat(&mut stream, &body_str, &h),
+        ("POST", "/v1/messages") | ("POST", "/messages") => handle_anthropic_messages(&mut stream, &body_str, &h),
+        ("POST", "/v1/messages/count_tokens") | ("POST", "/messages/count_tokens") => {
+            let Ok(_) = JsonValue::parse(&body_str) else {
+                return write_json(&mut stream, 400, &json_err("Invalid JSON body"));
+            };
+            let est = (body_str.len() / 4).max(1);
+            write_json(&mut stream, 200, &format!(r#"{{"input_tokens":{}}}"#, est))
+        }
         ("OPTIONS", _) => {
             let hdr = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
             stream.write_all(hdr.as_bytes())
@@ -899,7 +928,12 @@ fn parse_anthropic_qwen_messages(req: &JsonValue, raw_images: &mut Vec<RgbImage>
                             }
                         }
                         "tool_result" => {
-                            let ctext = parse_content_multimodal(blk.get("content"), raw_images)?;
+                            let mut ctext = parse_content_multimodal(blk.get("content"), raw_images)?;
+                            if blk.get("is_error").and_then(|v| v.as_bool()) == Some(true)
+                                && !ctext.starts_with("[Tool Error]")
+                            {
+                                ctext = format!("[Tool Error]\n{}", ctext);
+                            }
                             tool_results.push(ctext);
                         }
                         _ => {}
@@ -952,6 +986,30 @@ fn qwen_is_long_artifact_prompt(msgs: &[(String, String)]) -> bool {
         || last_user.contains("网页")
 }
 
+fn extract_response_format_hint(req: &JsonValue) -> Option<String> {
+    let rf = req.get("response_format")?;
+    let rtype = rf.get("type").and_then(|v| v.as_str())?;
+    match rtype {
+        "json_object" => Some("You MUST output ONLY a single valid JSON object with no markdown code fences or extra text.".into()),
+        "json_schema" => {
+            let schema_str = rf
+                .get("json_schema")
+                .and_then(|js| js.get("schema").or(Some(js)))
+                .map(|s| s.to_json_string())
+                .unwrap_or_default();
+            if schema_str.is_empty() {
+                Some("You MUST output ONLY a single valid JSON object matching the requested schema with no markdown code fences or extra text.".into())
+            } else {
+                Some(format!(
+                    "You MUST output ONLY valid JSON strictly conforming to this JSON Schema (no markdown code fences or extra text):\n{}",
+                    schema_str
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
 fn handle_openai_chat(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) -> std::io::Result<()> {
     let Ok(req) = JsonValue::parse(body_str) else {
         return write_json(stream, 400, &json_err("Invalid JSON body"));
@@ -978,7 +1036,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) 
         Ok(None) => {}
         Err(msg) => return write_json(stream, 400, &json_err(msg)),
     }
-    if let Some(s) = req.get("seed").and_then(|x| x.as_u64()) { params.seed = s; }
+    params.seed = req.get("seed").and_then(|x| x.as_u64()).unwrap_or_else(next_request_seed);
     if let Some(cv) = req.get("control_vector_scale").and_then(|x| x.as_f64()) {
         params.control_vector_scale = Some(cv as f32);
     }
@@ -1004,7 +1062,9 @@ fn handle_openai_chat(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) 
     let mut raw_images = Vec::new();
     if let Some(arr) = req.get("messages").and_then(|x| x.as_array()) {
         for item in arr {
-            let role = item.get("role").and_then(|x| x.as_str()).unwrap_or("user").to_string();
+            let raw_role = item.get("role").and_then(|x| x.as_str()).unwrap_or("user");
+            // OpenAI Codex / Agents SDK / Cursor send `"developer"` — normalize to `"system"` per Qwen3.8 GGUF template
+            let role = if raw_role == "developer" { "system".to_string() } else { raw_role.to_string() };
             let mut content = match parse_content_multimodal(item.get("content"), &mut raw_images) {
                 Ok(c) => c,
                 Err(e) => return write_json(stream, 400, &json_err(&e)),
@@ -1032,7 +1092,15 @@ fn handle_openai_chat(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) 
                 }
                 content = formatted;
             }
-            msgs.push((role, content));
+            if role == "system" && msgs.last().map(|(r, _)| r.as_str()) == Some("system") {
+                let prev = &mut msgs.last_mut().unwrap().1;
+                if !content.trim().is_empty() {
+                    if !prev.trim().is_empty() { prev.push('\n'); }
+                    prev.push_str(&content);
+                }
+            } else {
+                msgs.push((role, content));
+            }
         }
     }
     if msgs.is_empty() {
@@ -1075,6 +1143,10 @@ fn handle_openai_chat(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) 
             sys_prefix.push_str("\n\n");
             sys_prefix.push_str(&hint);
         }
+    }
+    if let Some(rf_hint) = extract_response_format_hint(&req) {
+        if !sys_prefix.is_empty() { sys_prefix.push_str("\n\n"); }
+        sys_prefix.push_str(&rf_hint);
     }
     if !sys_prefix.is_empty() {
         if msgs.first().map(|(r, _)| r.as_str()) == Some("system") {
@@ -1363,6 +1435,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &ServerH
     if let Some(t) = req.get("temperature").and_then(|x| x.as_f64()) { params.temperature = t as f32; }
     if let Some(p) = req.get("top_p").and_then(|x| x.as_f64()) { params.top_p = p as f32; }
     if let Some(k) = req.get("top_k").and_then(|x| x.as_u64()) { params.top_k = k as usize; }
+    params.seed = req.get("seed").and_then(|x| x.as_u64()).unwrap_or_else(next_request_seed);
     if let Some(m) = req.get("max_tokens").and_then(|x| x.as_u64()) {
         if m == 0 {
             return write_json(stream, 400, &json_err("max_tokens must be >= 1"));
@@ -1421,6 +1494,10 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &ServerH
             sys_prefix.push_str("\n\n");
             sys_prefix.push_str(&hint);
         }
+    }
+    if let Some(rf_hint) = extract_response_format_hint(&req) {
+        if !sys_prefix.is_empty() { sys_prefix.push_str("\n\n"); }
+        sys_prefix.push_str(&rf_hint);
     }
     if !sys_prefix.is_empty() {
         if msgs.first().map(|(r, _)| r.as_str()) == Some("system") {
@@ -3889,5 +3966,26 @@ mod tests {
         assert!(msgs[2].1.contains("[120,80]"));
         assert_eq!(msgs[3].0, "tool");
         assert_eq!(msgs[3].1, "Clicked (120, 80)");
+    }
+
+    #[test]
+    fn test_real_user_ux_helpers() {
+        // Unique per-request seed when omitted
+        let s1 = next_request_seed();
+        let s2 = next_request_seed();
+        assert_ne!(s1, s2);
+        assert_ne!(s1, 0);
+
+        // Expect: 100-continue parsed cleanly without rejecting
+        let mut r = Cursor::new(b"Host: localhost\r\nContent-Length: 10\r\nExpect: 100-continue\r\n\r\n");
+        let ph = parse_headers_rfc9112(&mut r).unwrap();
+        assert!(ph.expect_continue);
+        assert_eq!(ph.content_len, Some(10));
+
+        // response_format json_object & json_schema
+        let j_obj = JsonValue::parse(r#"{"response_format":{"type":"json_object"}}"#).unwrap();
+        assert!(extract_response_format_hint(&j_obj).unwrap().contains("JSON object"));
+        let j_sch = JsonValue::parse(r#"{"response_format":{"type":"json_schema","json_schema":{"name":"u","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}}}"#).unwrap();
+        assert!(extract_response_format_hint(&j_sch).unwrap().contains("\"boolean\""));
     }
 }

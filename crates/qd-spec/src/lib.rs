@@ -575,16 +575,16 @@ impl ThinkingGuard {
         }
 
         self.recent.push(tok);
-        if self.recent.len() > 512 {
-            self.recent.drain(..256);
+        if self.recent.len() > 1024 {
+            self.recent.drain(..512);
         }
 
         if self.in_think {
             self.think_tokens += 1;
             let hit_budget = self.think_budget > 0 && self.think_tokens >= self.think_budget;
-            // In-think multi-period repetition breaker: 3x repeat of 8..64 tokens (or 5x repeat of 5..7 tokens)
-            // cleanly exits infinite thinking loops without false-triggering on legitimate math tables!
-            let hit_think_loop = self.has_consecutive_repeat(8, 64, 3)
+            // In-think multi-period repetition breaker: 3x repeat of 8..128 tokens (or 5x repeat of 5..7 tokens)
+            // cleanly exits infinite thinking loops (including long paragraph self-doubt loops!) without false-triggering.
+            let hit_think_loop = self.has_consecutive_repeat(8, 128, 3)
                 || self.has_consecutive_repeat(5, 7, 5);
             if hit_budget || hit_think_loop {
                 if let Some(end_id) = self.think_end_id {
@@ -596,9 +596,11 @@ impl ThinkingGuard {
             return GuardAction::Continue;
         }
 
-        // Answer-phase exact multi-period repetition breaker: 4x consecutive repeats of 8..64 tokens
+        // Answer-phase exact multi-period repetition breaker:
+        // - 4x consecutive repeats of 12..31 tokens
+        // - 3x consecutive repeats of 32..160 tokens (catches long multi-line paragraph loops!)
         let min_p = self.loop_ngram.min(12);
-        if self.has_consecutive_repeat(min_p, 64, 4) {
+        if self.has_consecutive_repeat(32, 160, 3) || self.has_consecutive_repeat(min_p, 31, 4) {
             return GuardAction::ForceStopLoop;
         }
         GuardAction::Continue
@@ -1366,6 +1368,21 @@ mod tests {
         }
         assert_eq!(fired, Some(GuardAction::ForceCloseThink(120_030)));
         assert!(!tg.in_think);
+
+        // Answer-phase 75-token paragraph loop triggers ForceStopLoop on 3rd repetition!
+        let para: Vec<u32> = (1000..1075).collect();
+        let mut ans_fired = None;
+        for _ in 0..3 {
+            for &tok in &para {
+                let act = tg.observe(tok);
+                if act != GuardAction::Continue {
+                    ans_fired = Some(act);
+                    break;
+                }
+            }
+            if ans_fired.is_some() { break; }
+        }
+        assert_eq!(ans_fired, Some(GuardAction::ForceStopLoop));
     }
 
     #[test]
