@@ -228,6 +228,7 @@ pub fn run_batch_server(mut engine: PipelineBatchEngine, bind_addr: &str) -> std
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
+                let _ = s.set_nodelay(true);
                 let h = Arc::clone(&handle);
                 std::thread::spawn(move || {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3306,9 +3307,12 @@ pub fn run_hy41_server(mut engine: Hy41Engine, bind_addr: &str) -> std::io::Resu
         dfly2_accepted,
     });
     for stream in listener.incoming().flatten() {
+        let _ = stream.set_nodelay(true);
         let h = Arc::clone(&handle);
         std::thread::spawn(move || {
-            let _ = handle_hy41_conn(stream, h);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = handle_hy41_conn(stream, h);
+            }));
         });
     }
     Ok(())

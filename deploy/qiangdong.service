@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/QiangDong
+ExecStartPre=-/opt/QiangDong/scripts/hw_tune_x99.sh
 ExecStart=/opt/QiangDong/target/release/qiangdong serve /data/models/swift15-iq3s/Swift-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf \
   --bind 0.0.0.0:8080 \
   --gpus 0,1 \
