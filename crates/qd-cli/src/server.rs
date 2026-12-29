@@ -15,7 +15,7 @@ use qd_model::{
 };
 use qd_tokenizer::{BpeTokenizer, Hy41ChatMessage, Hy41ChatToolCall, StreamUtf8Decoder};
 use qd_spec::{resolve_hy41_thinking_budget_ex, GuardAction, ThinkingGuard};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -1031,12 +1031,41 @@ fn qwen_parse_tool_calls_parsed(
     (visible.trim().to_string(), calls)
 }
 
+fn qwen_tool_call_key(name: &str, args_json: &str) -> String {
+    format!("{}\0{}", name, args_json)
+}
+
+fn qwen_apply_tool_loop_guard(
+    vis: String,
+    calls: Vec<ParsedHy41ToolCall>,
+    blocked: &HashSet<String>,
+) -> (String, Vec<ParsedHy41ToolCall>) {
+    if blocked.is_empty() || calls.is_empty() {
+        return (vis, calls);
+    }
+    if calls.iter().all(|c| blocked.contains(&qwen_tool_call_key(&c.name, &c.args_json))) {
+        let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+        let out = if vis.trim().is_empty() {
+            format!(
+                "Detected a repeated tool-call loop on `{}` without new progress; stopped repeating the same command(s) to prevent unbounded context growth. Please review the latest tool output above or specify the next step.",
+                names.join("`, `")
+            )
+        } else {
+            vis
+        };
+        return (out, Vec::new());
+    }
+    (vis, calls)
+}
+
 fn qwen_parse_tool_calls(
     text: &str,
     allowed_tools: &[String],
     param_schemas: &BTreeMap<String, BTreeMap<String, String>>,
+    blocked_loop_calls: &HashSet<String>,
 ) -> (String, Vec<JsonValue>) {
     let (vis, parsed) = qwen_parse_tool_calls_parsed(text, allowed_tools, param_schemas);
+    let (vis, parsed) = qwen_apply_tool_loop_guard(vis, parsed, blocked_loop_calls);
     let calls = parsed
         .into_iter()
         .enumerate()
@@ -1124,6 +1153,163 @@ fn qwen_inject_no_tools_runtime_note(msgs: &mut Vec<(String, String)>, explicit_
         }
     }
     msgs.insert(0, ("system".into(), NOTE.trim_start().to_string()));
+}
+
+fn qwen_fnv1a_64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Unified Qwen3.8 message sanitizer, cross-turn tool-call loop guard (period 1/2/3), and system-prefix injector.
+/// Shared by both OpenAI `/v1/chat/completions` and Anthropic `/v1/messages`:
+/// 1. Repairs interrupted/restarted streams (drops empty assistant stubs, closes unclosed `<think>`,
+///    closes orphaned `<tool_call>` without `<tool_response>`, aligns `<think>\n\n</think>\n\n` on tool turns).
+/// 2. Detects cross-turn tool-call cycles (`A->A`, `A->B->A->B`, `A->B->C->A->B->C`) without invalidating
+///    earlier prefix-cache turns (appends `[Loop Guard]` strictly to the tail message) and returns the
+///    canonical blocked call keys as a hard output safety backstop.
+#[allow(clippy::too_many_arguments)]
+fn qwen_prepare_messages(
+    msgs: &mut Vec<(String, String)>,
+    enable_thinking: bool,
+    effort_str: &str,
+    tools_json: &[String],
+    tool_hint: Option<String>,
+    rf_hint: Option<String>,
+    explicit_empty_tools: bool,
+    allowed_tools: &[String],
+    param_schemas: &BTreeMap<String, BTreeMap<String, String>>,
+) -> HashSet<String> {
+    let has_tools = !tools_json.is_empty();
+
+    // 1. Sanitize interrupted/resumed multi-turn history
+    let orig = std::mem::take(msgs);
+    let mut clean: Vec<(String, String)> = Vec::with_capacity(orig.len() + 2);
+    for (idx, (role, raw_content)) in orig.iter().enumerate() {
+        let mut content = raw_content.clone();
+        if role == "assistant" {
+            if content.trim().is_empty() {
+                continue; // Drop empty aborted assistant stub from interrupted stream
+            }
+            if content.contains("<think>") && !content.contains("</think>") {
+                if let Some(tc_pos) = content.find("<tool_call>") {
+                    content.insert_str(tc_pos, "\n</think>\n\n");
+                } else {
+                    content.push_str("\n</think>");
+                }
+            }
+            let has_tc = content.contains("<tool_call>");
+            if has_tc && !content.contains("<think>") {
+                content = format!("<think>\n\n</think>\n\n{}", content);
+            }
+            clean.push((role.clone(), content));
+            if has_tc {
+                let next_is_tool = orig.get(idx + 1).map(|(r, _)| r.as_str()) == Some("tool");
+                if !next_is_tool {
+                    clean.push((
+                        "tool".into(),
+                        "[Tool call interrupted before returning output. Check current state once if needed or proceed directly.]".into(),
+                    ));
+                }
+            }
+        } else {
+            clean.push((role.clone(), content.clone()));
+        }
+    }
+    *msgs = clean;
+
+    // 2. Cross-turn tool-call cycle detection (period 1, 2, 3) on trailing tool turns
+    let mut blocked_loop_calls = HashSet::new();
+    if has_tools {
+        let mut turns: Vec<(Vec<String>, u64)> = Vec::new();
+        let mut i = 0usize;
+        while i < msgs.len() {
+            if msgs[i].0 == "assistant" && msgs[i].1.contains("<tool_call>") {
+                let (_, parsed) = qwen_parse_tool_calls_parsed(&msgs[i].1, allowed_tools, param_schemas);
+                let keys: Vec<String> = parsed.iter().map(|c| qwen_tool_call_key(&c.name, &c.args_json)).collect();
+                let mut res_acc = String::new();
+                let mut j = i + 1;
+                while j < msgs.len() && msgs[j].0 == "tool" {
+                    if !res_acc.is_empty() { res_acc.push('\0'); }
+                    res_acc.push_str(msgs[j].1.trim());
+                    j += 1;
+                }
+                if !keys.is_empty() {
+                    turns.push((keys, qwen_fnv1a_64(&res_acc)));
+                }
+                i = j;
+            } else {
+                if msgs[i].0 == "assistant" {
+                    turns.clear(); // Previous turn completed without tool calls; start fresh cycle window
+                }
+                i += 1;
+            }
+        }
+
+        let n = turns.len();
+        let mut cycle_p = 0usize;
+        if n >= 2 && turns[n - 1].0 == turns[n - 2].0 && turns[n - 1].1 == turns[n - 2].1 {
+            cycle_p = 1;
+        } else if n >= 3 && turns[n - 1].0 == turns[n - 2].0 && turns[n - 2].0 == turns[n - 3].0 {
+            cycle_p = 1;
+        } else {
+            for p in 2..=3 {
+                if n >= 2 * p && (0..p).all(|k| turns[n - p + k].0 == turns[n - 2 * p + k].0) {
+                    cycle_p = p;
+                    break;
+                }
+            }
+        }
+        if cycle_p > 0 {
+            for t in &turns[n - cycle_p..n] {
+                for k in &t.0 {
+                    blocked_loop_calls.insert(k.clone());
+                }
+            }
+            if let Some((_, last_c)) = msgs.last_mut() {
+                last_c.push_str(
+                    "\n\n[Loop Guard: The recent tool-call sequence has repeated without progress. Do NOT invoke the same command(s) again. Use the outputs already collected above to take a genuinely different next step, or stop calling tools and report the result/blocker directly to the user.]",
+                );
+            }
+        }
+    }
+
+    // 3. Inject Qwen3.8 effort instruction, # Tools block, response_format hint, or no-tools safety note
+    let mut sys_prefix = String::new();
+    if enable_thinking {
+        if effort_str == "low" {
+            sys_prefix.push_str("Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.");
+        } else if effort_str == "xhigh" {
+            sys_prefix.push_str("Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.");
+        }
+    }
+    if has_tools {
+        if !sys_prefix.is_empty() { sys_prefix.push_str("\n\n"); }
+        sys_prefix.push_str(&qwen_render_tools_block(tools_json));
+        if let Some(hint) = tool_hint {
+            sys_prefix.push_str("\n\n");
+            sys_prefix.push_str(&hint);
+        }
+    }
+    if let Some(hint) = rf_hint {
+        if !sys_prefix.is_empty() { sys_prefix.push_str("\n\n"); }
+        sys_prefix.push_str(&hint);
+    }
+    if !sys_prefix.is_empty() {
+        if msgs.first().map(|(r, _)| r.as_str()) == Some("system") {
+            let old = msgs[0].1.trim().to_string();
+            msgs[0].1 = if old.is_empty() { sys_prefix } else { format!("{}\n\n{}", sys_prefix, old) };
+        } else {
+            msgs.insert(0, ("system".into(), sys_prefix));
+        }
+    }
+    if !has_tools {
+        qwen_inject_no_tools_runtime_note(msgs, explicit_empty_tools);
+    }
+    blocked_loop_calls
 }
 
 fn qwen_format_tool_call_xml(fname: &str, args_val: Option<&JsonValue>) -> String {
@@ -1218,9 +1404,11 @@ fn parse_anthropic_qwen_messages(req: &JsonValue, raw_images: &mut Vec<RgbImage>
                     } else {
                         text_parts
                     };
-                    for xml in tool_calls_xml {
-                        if !formatted.trim().is_empty() {
-                            formatted.push_str("\n\n");
+                    for (ti, xml) in tool_calls_xml.into_iter().enumerate() {
+                        if ti == 0 {
+                            if !formatted.trim().is_empty() { formatted.push_str("\n\n"); }
+                        } else {
+                            formatted.push('\n');
                         }
                         formatted.push_str(&xml);
                     }
@@ -1355,12 +1543,18 @@ fn handle_openai_chat(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) 
                     content
                 };
                 if let Some(tc_arr) = item.get("tool_calls").and_then(|x| x.as_array()) {
+                    let mut emitted = 0usize;
                     for tc in tc_arr {
                         let fobj = tc.get("function").unwrap_or(tc);
                         let fname = fobj.get("name").and_then(|x| x.as_str()).unwrap_or("");
                         if fname.is_empty() { continue; }
-                        if !formatted.trim().is_empty() { formatted.push_str("\n\n"); }
+                        if emitted == 0 {
+                            if !formatted.trim().is_empty() { formatted.push_str("\n\n"); }
+                        } else {
+                            formatted.push('\n');
+                        }
                         formatted.push_str(&qwen_format_tool_call_xml(fname, fobj.get("arguments")));
+                        emitted += 1;
                     }
                 }
                 content = formatted;
@@ -1400,38 +1594,17 @@ fn handle_openai_chat(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) 
         );
     }
 
-    // Inject Qwen3.8 official reasoning_effort instruction & # Tools system prompt when requested
-    let mut sys_prefix = String::new();
-    if enable_thinking {
-        if effort_str == "low" {
-            sys_prefix.push_str("Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.");
-        } else if effort_str == "xhigh" {
-            sys_prefix.push_str("Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.");
-        }
-    }
-    if has_tools {
-        if !sys_prefix.is_empty() { sys_prefix.push_str("\n\n"); }
-        sys_prefix.push_str(&qwen_render_tools_block(&tools_json));
-        if let Some(hint) = tool_hint {
-            sys_prefix.push_str("\n\n");
-            sys_prefix.push_str(&hint);
-        }
-    }
-    if let Some(rf_hint) = extract_response_format_hint(&req) {
-        if !sys_prefix.is_empty() { sys_prefix.push_str("\n\n"); }
-        sys_prefix.push_str(&rf_hint);
-    }
-    if !sys_prefix.is_empty() {
-        if msgs.first().map(|(r, _)| r.as_str()) == Some("system") {
-            let old = msgs[0].1.trim().to_string();
-            msgs[0].1 = if old.is_empty() { sys_prefix } else { format!("{}\n\n{}", sys_prefix, old) };
-        } else {
-            msgs.insert(0, ("system".into(), sys_prefix));
-        }
-    }
-    if !has_tools {
-        qwen_inject_no_tools_runtime_note(&mut msgs, explicit_empty_tools);
-    }
+    let blocked_loop_calls = qwen_prepare_messages(
+        &mut msgs,
+        enable_thinking,
+        &effort_str,
+        &tools_json,
+        tool_hint,
+        extract_response_format_hint(&req),
+        explicit_empty_tools,
+        &allowed_tools,
+        &param_schemas,
+    );
 
     let _guard = ActiveReqGuard::enter(&h.metrics);
     let req_max_tokens = params.max_tokens;
@@ -1572,7 +1745,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) 
                         pending_buf.clear();
                     }
                     if has_tools && !tc_buf.is_empty() {
-                        let (vis, calls) = qwen_parse_tool_calls(&tc_buf, &allowed_tools, &param_schemas);
+                        let (vis, calls) = qwen_parse_tool_calls(&tc_buf, &allowed_tools, &param_schemas, &blocked_loop_calls);
                         if !vis.is_empty() {
                             let _ = emit_delta(stream, "content", &vis, &mut sent_role);
                         }
@@ -1652,7 +1825,7 @@ fn handle_openai_chat(stream: &mut TcpStream, body_str: &str, h: &ServerHandle) 
             }
         }
         let (reasoning_opt, raw_content) = qwen_split_thinking(&full_text, enable_thinking);
-        let (clean_content, tool_calls) = qwen_parse_tool_calls(&raw_content, &allowed_tools, &param_schemas);
+        let (clean_content, tool_calls) = qwen_parse_tool_calls(&raw_content, &allowed_tools, &param_schemas, &blocked_loop_calls);
         let reason = if !tool_calls.is_empty() {
             "tool_calls"
         } else if gen_toks >= req_max_tokens {
@@ -1754,38 +1927,17 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &ServerH
         params.thinking_budget = qwen_thinking_budget(explicit_tb, params.max_tokens, long_artifact);
     }
 
-    // Inject Qwen3.8 reasoning_effort instruction & # Tools system prompt (or no-tools safety note)
-    let mut sys_prefix = String::new();
-    if enable_thinking {
-        if effort_str == "low" {
-            sys_prefix.push_str("Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.");
-        } else if effort_str == "xhigh" {
-            sys_prefix.push_str("Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.");
-        }
-    }
-    if has_tools {
-        if !sys_prefix.is_empty() { sys_prefix.push_str("\n\n"); }
-        sys_prefix.push_str(&qwen_render_tools_block(&tools_json));
-        if let Some(hint) = tool_hint {
-            sys_prefix.push_str("\n\n");
-            sys_prefix.push_str(&hint);
-        }
-    }
-    if let Some(rf_hint) = extract_response_format_hint(&req) {
-        if !sys_prefix.is_empty() { sys_prefix.push_str("\n\n"); }
-        sys_prefix.push_str(&rf_hint);
-    }
-    if !sys_prefix.is_empty() {
-        if msgs.first().map(|(r, _)| r.as_str()) == Some("system") {
-            let old = msgs[0].1.trim().to_string();
-            msgs[0].1 = if old.is_empty() { sys_prefix } else { format!("{}\n\n{}", sys_prefix, old) };
-        } else {
-            msgs.insert(0, ("system".into(), sys_prefix));
-        }
-    }
-    if !has_tools {
-        qwen_inject_no_tools_runtime_note(&mut msgs, explicit_empty_tools);
-    }
+    let blocked_loop_calls = qwen_prepare_messages(
+        &mut msgs,
+        enable_thinking,
+        &effort_str,
+        &tools_json,
+        tool_hint,
+        extract_response_format_hint(&req),
+        explicit_empty_tools,
+        &allowed_tools,
+        &param_schemas,
+    );
     let total_text_bytes: usize = msgs.iter().map(|(_, c)| c.len()).sum();
     if raw_images.is_empty() && total_text_bytes > h.max_ctx.saturating_mul(48) {
         let est_toks = (total_text_bytes / 4).max(h.max_ctx + 1);
@@ -1962,6 +2114,7 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &ServerH
                     let mut parsed_calls = Vec::new();
                     if has_tools && !tc_buf.is_empty() {
                         let (vis, calls) = qwen_parse_tool_calls_parsed(&tc_buf, &allowed_tools, &param_schemas);
+                        let (vis, calls) = qwen_apply_tool_loop_guard(vis, calls, &blocked_loop_calls);
                         if !vis.is_empty() {
                             let _ = emit_anth_delta(stream, "text", "text_delta", "text", &vis, &mut active_block, &mut block_idx);
                         }
@@ -2045,7 +2198,8 @@ fn handle_anthropic_messages(stream: &mut TcpStream, body_str: &str, h: &ServerH
 
     let (reasoning_opt, raw_text) = qwen_split_thinking(&full_text, enable_thinking);
     let (clean_text, parsed_calls) = if has_tools {
-        qwen_parse_tool_calls_parsed(&raw_text, &allowed_tools, &param_schemas)
+        let (vis, calls) = qwen_parse_tool_calls_parsed(&raw_text, &allowed_tools, &param_schemas);
+        qwen_apply_tool_loop_guard(vis, calls, &blocked_loop_calls)
     } else {
         (raw_text, Vec::new())
     };
@@ -4154,7 +4308,7 @@ mod tests {
         let raw_tc = "<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>";
         let allowed = vec!["get_weather".to_string(), "get_time".to_string()];
         let empty_schemas = BTreeMap::new();
-        let (vis, calls) = qwen_parse_tool_calls(raw_tc, &allowed, &empty_schemas);
+        let (vis, calls) = qwen_parse_tool_calls(raw_tc, &allowed, &empty_schemas, &HashSet::new());
         assert!(vis.is_empty());
         assert_eq!(calls.len(), 1);
         let f = calls[0].get("function").unwrap();
@@ -4163,7 +4317,7 @@ mod tests {
 
         // Multi-function inside one <tool_call> block
         let multi_tc = "<tool_call>\n<function=get_weather>\n<parameter=city>\nLondon\n</parameter>\n</function>\n<function=get_time>\n<parameter=timezone>\nUTC\n</parameter>\n</function>\n</tool_call>";
-        let (vis2, calls2) = qwen_parse_tool_calls(multi_tc, &allowed, &empty_schemas);
+        let (vis2, calls2) = qwen_parse_tool_calls(multi_tc, &allowed, &empty_schemas, &HashSet::new());
         assert!(vis2.is_empty());
         assert_eq!(calls2.len(), 2);
         assert_eq!(calls2[1].get("function").unwrap().get("name").and_then(|x| x.as_str()), Some("get_time"));
@@ -4311,5 +4465,52 @@ mod tests {
         assert_eq!(PressureMonitor::next_level_with_hysteresis(4, 6500), 3);
         // Nominal at 64 GiB
         assert_eq!(PressureMonitor::next_level_with_hysteresis(0, 65536), 0);
+    }
+
+    #[test]
+    fn test_qwen_interrupted_history_and_tool_loop_guard() {
+        let allowed = vec!["run_shell".to_string(), "read_file".to_string()];
+        let schemas = BTreeMap::new();
+        let tools_json = vec![r#"{"type":"function","function":{"name":"run_shell"}}"#.to_string()];
+        let tc_a = "<tool_call>\n<function=run_shell>\n<parameter=command>\npsi\n</parameter>\n</function>\n</tool_call>";
+        let tc_b = "<tool_call>\n<function=read_file>\n<parameter=path>\na.log\n</parameter>\n</function>\n</tool_call>";
+
+        // 1. Interrupted stream sanitization: empty stub dropped, unclosed <think> closed, orphan tool_call closed
+        let mut interrupted = vec![
+            ("user".into(), "Check status".into()),
+            ("assistant".into(), "   ".into()),
+            ("assistant".into(), format!("<think>\npartial thought{}", tc_a)),
+            ("user".into(), "continue".into()),
+        ];
+        let blk0 = qwen_prepare_messages(&mut interrupted, true, "medium", &tools_json, None, None, false, &allowed, &schemas);
+        assert!(blk0.is_empty());
+        assert_eq!(interrupted.len(), 5); // system + user + assistant + synthetic tool + user
+        assert!(interrupted[2].1.contains("</think>"));
+        assert_eq!(interrupted[3].0, "tool");
+        assert!(interrupted[3].1.contains("interrupted"));
+
+        // 2. Period-2 alternating ping-pong (A, B, A, B) triggers Loop Guard & blocks repeating A or B, while allowing new C
+        let mut pp = vec![
+            ("user".into(), "Fix build".into()),
+            ("assistant".into(), tc_a.into()),
+            ("tool".into(), "out_a".into()),
+            ("assistant".into(), tc_b.into()),
+            ("tool".into(), "out_b".into()),
+            ("assistant".into(), tc_a.into()),
+            ("tool".into(), "out_a".into()),
+            ("assistant".into(), tc_b.into()),
+            ("tool".into(), "out_b".into()),
+        ];
+        let blk2 = qwen_prepare_messages(&mut pp, true, "medium", &tools_json, None, None, false, &allowed, &schemas);
+        assert_eq!(blk2.len(), 2);
+        assert!(pp.last().unwrap().1.contains("[Loop Guard:"));
+        // Prefix turns before the tail stay clean for prefix cache reuse
+        assert!(!pp[3].1.contains("[Loop Guard:"));
+        let (vis_rep, calls_rep) = qwen_parse_tool_calls(tc_a, &allowed, &schemas, &blk2);
+        assert!(calls_rep.is_empty());
+        assert!(vis_rep.contains("repeated tool-call loop"));
+        let tc_c = "<tool_call>\n<function=run_shell>\n<parameter=command>\nls -la\n</parameter>\n</function>\n</tool_call>";
+        let (_, calls_new) = qwen_parse_tool_calls(tc_c, &allowed, &schemas, &blk2);
+        assert_eq!(calls_new.len(), 1);
     }
 }
