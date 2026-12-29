@@ -6,7 +6,6 @@
 // - MoE Router Top-10 + Shared Expert Scalar Gate + Token Gather/Scatter-Add + 47-dim Control Vector
 
 #include "qd_common.cuh"
-#include <cstdlib>
 
 static __device__ __forceinline__ float qd_sigmoid(float x) {
     return 1.0f / (1.0f + __expf(-x));
@@ -869,11 +868,11 @@ qd_gdn_prep_qk_kernel(
 
 __global__ void __launch_bounds__(256)
 qd_gdn_prep_decay_beta_kernel(
-    float* __restrict__ alpha_io,   // [M, 48] -> overwritten IN-PLACE with decay (or log_decay if store_log=1)
+    float* __restrict__ alpha_io,   // [M, 48] -> overwritten IN-PLACE with decay!
     float* __restrict__ beta_io,    // [M, 48] -> overwritten IN-PLACE with sigmoid(beta)!
     const float* __restrict__ ssm_a,
     const float* __restrict__ ssm_dt_bias,
-    int M, int num_heads, int store_log
+    int M, int num_heads
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= M * num_heads) return;
@@ -882,178 +881,8 @@ qd_gdn_prep_decay_beta_kernel(
     float neg_a = (a_raw < 0.0f) ? a_raw : -__expf(a_raw);
     float alpha_x = alpha_io[idx] + ssm_dt_bias[h];
     float sp = (alpha_x > 20.0f) ? alpha_x : log1pf(__expf(alpha_x));
-    float log_d = neg_a * sp;
-    alpha_io[idx] = store_log ? log_d : __expf(log_d);
+    alpha_io[idx] = __expf(neg_a * sp);
     beta_io[idx]  = qd_sigmoid(beta_io[idx]);
-}
-
-__global__ void __launch_bounds__(256)
-qd_exp_inplace_f32_kernel(float* __restrict__ x, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) x[i] = __expf(x[i]);
-}
-
-__global__ void __launch_bounds__(256)
-qd_gdn_f32_to_fp16_kernel(const float* __restrict__ src, half* __restrict__ dst, size_t n) {
-    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = __float2half(src[i]);
-}
-
-__global__ void __launch_bounds__(256)
-qd_gdn_scale_state_kernel(float* __restrict__ ssm_state, const float* __restrict__ g_last_exp, int num_heads) {
-    // 48 * 128 * 128 = 786,432 floats -> scales S[h] *= exp(Gamma_last[h])
-    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    size_t total = (size_t)num_heads * 128 * 128;
-    if (i >= total) return;
-    int h = (int)(i >> 14); // / 16384
-    ssm_state[i] *= __ldg(&g_last_exp[h]);
-}
-
-// ---- 7-WY. Chunkwise WY-Representation Tensor-Core Gated DeltaNet (C=64, 100 TFLOPS HMMA.884!) ----
-// Step WY-1: Per-(chunk, head) parallel prep of Q_raw, K_raw, Q_sc, K_sc, RHS_W, RHS_U, and exp(Gamma_last)!
-__global__ void __launch_bounds__(128)
-qd_gdn_wy_prep_chunk_kernel(
-    const float* __restrict__ qkv,       // [M, 10240] (pre-normalized Q, K, raw V)
-    const float* __restrict__ log_g,     // [M, 48] (<= 0)
-    const float* __restrict__ beta_in,   // [M, 48]
-    half* __restrict__ q_raw_out,        // [nc*48, 64, 128]
-    half* __restrict__ k_raw_out,        // [nc*48, 64, 128]
-    half* __restrict__ q_sc_out,         // [nc*48, 64, 128]
-    half* __restrict__ k_sc_out,         // [nc*48, 64, 128]
-    half* __restrict__ rhs_w_out,        // [nc*48, 64, 128]
-    half* __restrict__ rhs_u_out,        // [nc*48, 64, 128]
-    float* __restrict__ g_last_exp_out,  // [nc*48]
-    int m0, int nc
-) {
-    int ch = blockIdx.x; // 0 .. nc*48 - 1
-    int c  = ch / 48;
-    int h  = ch % 48;
-    int qk_h = h & 15;   // EXACT qwen4exp modulo head pairing (h % 16)
-    int d = threadIdx.x; // 0..127
-    int m_base = m0 + c * 64;
-
-    __shared__ float sG[64];
-    __shared__ float sB[64];
-    if (d < 64) {
-        sG[d] = log_g[(size_t)(m_base + d) * 48 + h];
-        sB[d] = beta_in[(size_t)(m_base + d) * 48 + h];
-    }
-    __syncthreads();
-
-    // Exclusive-to-inclusive prefix sum over 64 log-decays on thread 0 (takes ~64 cycles!)
-    if (d == 0) {
-        float acc = 0.0f;
-        for (int t = 0; t < 64; ++t) {
-            acc += sG[t];
-            sG[t] = acc;
-        }
-        g_last_exp_out[ch] = __expf(acc);
-    }
-    __syncthreads();
-
-    float g_end = sG[63];
-    size_t ch_base = (size_t)ch * 64 * 128;
-    for (int t = 0; t < 64; ++t) {
-        const float* row = qkv + (size_t)(m_base + t) * 10240;
-        float qv = row[qk_h * 128 + d];
-        float kv = row[2048 + qk_h * 128 + d];
-        float vv = row[4096 + h * 128 + d];
-        float gt = sG[t];
-        float bt = sB[t];
-        float e_g    = __expf(gt);           // <= 1.0
-        float e_tail = __expf(g_end - gt);   // <= 1.0
-
-        size_t dst = ch_base + (size_t)t * 128 + d;
-        q_raw_out[dst] = __float2half(qv);
-        k_raw_out[dst] = __float2half(kv);
-        q_sc_out[dst]  = __float2half(e_g * qv);
-        k_sc_out[dst]  = __float2half(e_tail * kv);
-        rhs_w_out[dst] = __float2half((bt * e_g) * kv);
-        rhs_u_out[dst] = __float2half(bt * vv);
-    }
-}
-
-// Step WY-2: Exact 64x64 Unit Lower-Triangular Inverse T = (I + A)^{-1} + Causal Mask P!
-// 64 threads/block -> 100% parallel across all 64 columns in 32.5 KiB SMEM, 0 spills!
-__global__ void __launch_bounds__(64)
-qd_gdn_wy_invert_and_mask_kernel(
-    const float* __restrict__ kk32,    // [nc*48, 64, 64]
-    const float* __restrict__ qk32,    // [nc*48, 64, 64]
-    const float* __restrict__ log_g,   // [M, 48]
-    const float* __restrict__ beta_in, // [M, 48]
-    half* __restrict__ t_inv_out,      // [nc*48, 64, 64]
-    half* __restrict__ p_mask_out,     // [nc*48, 64, 64]
-    int m0
-) {
-    int ch  = blockIdx.x;
-    int c   = ch / 48;
-    int h   = ch % 48;
-    int col = threadIdx.x; // 0..63
-    int m_base = m0 + c * 64;
-
-    __shared__ float sG[64];
-    __shared__ float sB[64];
-    __shared__ float sA[64][64];
-    __shared__ float sT[64][64];
-
-    sG[col] = log_g[(size_t)(m_base + col) * 48 + h];
-    sB[col] = beta_in[(size_t)(m_base + col) * 48 + h];
-    __syncthreads();
-
-    if (col == 0) {
-        float acc = 0.0f;
-        for (int t = 0; t < 64; ++t) {
-            acc += sG[t];
-            sG[t] = acc;
-        }
-    }
-    __syncthreads();
-
-    float g_col = sG[col];
-    size_t mat_base = (size_t)ch * 64 * 64;
-    for (int r = 0; r < 64; ++r) {
-        size_t off = mat_base + (size_t)r * 64 + col;
-        float e_diff = (col <= r) ? __expf(sG[r] - g_col) : 0.0f; // strictly <= 1.0!
-        sA[r][col] = (col < r) ? (sB[r] * e_diff * kk32[off]) : 0.0f;
-        p_mask_out[off] = (col <= r) ? __float2half(e_diff * qk32[off]) : __float2half(0.0f);
-        sT[r][col] = (r == col) ? 1.0f : 0.0f;
-    }
-    __syncthreads();
-
-    // Exact unit lower-triangular inversion: (I + A) * T = I -> T[r, col] = -sum_{j=col}^{r-1} A[r,j]*T[j,col]
-    for (int r = 1; r < 64; ++r) {
-        if (col < r) {
-            float sum = 0.0f;
-            for (int j = col; j < r; ++j) {
-                sum = fmaf(sA[r][j], sT[j][col], sum);
-            }
-            sT[r][col] = -sum;
-        }
-        __syncthreads();
-    }
-
-    for (int r = 0; r < 64; ++r) {
-        t_inv_out[mat_base + (size_t)r * 64 + col] = __float2half(sT[r][col]);
-    }
-}
-
-__global__ void __launch_bounds__(256)
-qd_gdn_wy_unpack_out_kernel(
-    const float* __restrict__ o_in, // [nc, 48, 64, 128]
-    float* __restrict__ out,        // [M, 6144]
-    int m0, int nc
-) {
-    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    size_t total = (size_t)nc * 48 * 64 * 128;
-    if (idx >= total) return;
-    int d = (int)(idx & 127);
-    size_t rem = idx >> 7;
-    int t = (int)(rem & 63);
-    rem >>= 6;
-    int h = (int)(rem % 48);
-    int c = (int)(rem / 48);
-    int m = m0 + c * 64 + t;
-    out[(size_t)m * 6144 + h * 128 + d] = o_in[idx];
 }
 
 // Step 7B: 192-Block Column-Split 2-Barrier Double-Buffered SMEM GDN Recurrence (100% 80-SM Saturation!)
@@ -2384,182 +2213,13 @@ int qd_gdn_recurrent_step(
     // 1. Pre-pass: L2-norm Q/K IN-PLACE
     qd_gdn_prep_qk_kernel<<<M * 2 * qk_groups, 128, 0, st>>>((float*)qkv, M, head_dim, qk_groups, qkv_stride);
 
-    // Default to 192-block Column-Split 2-Barrier Recurrent (100% 80-SM saturation, 0 cuBLAS overhead!)
-    // Toggleable via QD_WY_GDN=1 for WY-Representation Tensor-Core GDN!
-    static int use_wy = -1;
-    if (use_wy < 0) {
-        const char* env_wy = std::getenv("QD_WY_GDN");
-        use_wy = (env_wy && env_wy[0] == '1') ? 1 : 0;
-    }
-    if (use_wy && M >= 64 && num_heads == 48 && head_dim == 128 && qk_groups == 16 &&
-        rt->cublas[gpu_slot] && rt->d_w_fp16[gpu_slot] && rt->d_x_fp16[gpu_slot]) {
-        // Store log_decay (<= 0) and sigmoid(beta) IN-PLACE
-        qd_gdn_prep_decay_beta_kernel<<<(M * num_heads + 255) >> 8, 256, 0, st>>>(
-            (float*)alpha_raw, (float*)beta_raw, ssm_a, ssm_dt_bias, M, num_heads, 1
-        );
-
-        const int nc_max = 8; // 8 chunks x 64 tokens = 512 tokens/sub-batch
-        const size_t blk_cd = (size_t)nc_max * 48 * 64 * 128; // 3,145,728
-        const size_t blk_cc = (size_t)nc_max * 48 * 64 * 64;  // 1,572,864
-
-        // Partition d_x_fp16[gpu_slot] (42M halfs = 84 MiB, uses 52.5 MiB):
-        half*  d_W16      = rt->d_x_fp16[gpu_slot];
-        half*  d_Ucorr16  = d_W16 + blk_cd;
-        half*  d_Qsc16    = d_Ucorr16 + blk_cd;
-        half*  d_Ksc16    = d_Qsc16 + blk_cd;
-        half*  d_P16      = d_Ksc16 + blk_cd;
-        half*  d_S16      = d_P16 + blk_cc;
-        float* d_Utilde32 = (float*)(d_S16 + (size_t)48 * 128 * 128);
-        float* d_O32      = d_Utilde32 + blk_cd;
-        float* d_g_last   = d_O32 + blk_cd;
-
-        // Partition d_w_fp16[gpu_slot] (32M halfs = 64 MiB, uses 39 MiB):
-        half*  d_T16      = rt->d_w_fp16[gpu_slot];
-        half*  d_RHS_W16  = d_T16 + blk_cc;
-        half*  d_RHS_U16  = d_RHS_W16 + blk_cd;
-        half*  d_Kraw16   = d_RHS_U16 + blk_cd;
-        half*  d_Qraw16   = d_Kraw16 + blk_cd;
-        float* d_KK32     = (float*)(d_Qraw16 + blk_cd);
-        float* d_QK32     = d_KK32 + blk_cc;
-
-        float one = 1.0f, neg_one = -1.0f, zero = 0.0f;
-        int m_done = 0;
-        while (m_done + 64 <= M) {
-            int nc = (M - m_done) / 64;
-            if (nc > nc_max) nc = nc_max;
-            int nch = nc * 48;
-
-            // Step WY-1: Prep chunk tensors & cumulative log-decay
-            qd_gdn_wy_prep_chunk_kernel<<<nch, 128, 0, st>>>(
-                qkv, alpha_raw, beta_raw,
-                d_Qraw16, d_Kraw16, d_Qsc16, d_Ksc16, d_RHS_W16, d_RHS_U16, d_g_last,
-                m_done, nc
-            );
-
-            // Step WY-2: Batched KK^T and QK^T across all nc*48 chunks (Volta HMMA.884!)
-            cublasGemmStridedBatchedEx(
-                rt->cublas[gpu_slot], CUBLAS_OP_T, CUBLAS_OP_N,
-                64, 64, 128, &one,
-                d_Kraw16, CUDA_R_16F, 128, 64 * 128,
-                d_Kraw16, CUDA_R_16F, 128, 64 * 128,
-                &zero, d_KK32, CUDA_R_32F, 64, 64 * 64,
-                nch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
-            );
-            cublasGemmStridedBatchedEx(
-                rt->cublas[gpu_slot], CUBLAS_OP_T, CUBLAS_OP_N,
-                64, 64, 128, &one,
-                d_Kraw16, CUDA_R_16F, 128, 64 * 128,
-                d_Qraw16, CUDA_R_16F, 128, 64 * 128,
-                &zero, d_QK32, CUDA_R_32F, 64, 64 * 64,
-                nch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
-            );
-
-            // Step WY-3: Exact 64x64 triangular inverse T = (I+A)^{-1} + causal mask P!
-            qd_gdn_wy_invert_and_mask_kernel<<<nch, 64, 0, st>>>(
-                d_KK32, d_QK32, alpha_raw, beta_raw, d_T16, d_P16, m_done
-            );
-
-            // Step WY-4: W16 = T16 @ RHS_W16 and Utilde32 = T16 @ RHS_U16 (Volta HMMA.884!)
-            cublasGemmStridedBatchedEx(
-                rt->cublas[gpu_slot], CUBLAS_OP_N, CUBLAS_OP_N,
-                128, 64, 64, &one,
-                d_RHS_W16, CUDA_R_16F, 128, 64 * 128,
-                d_T16,     CUDA_R_16F, 64,  64 * 64,
-                &zero, d_W16, CUDA_R_16F, 128, 64 * 128,
-                nch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
-            );
-            cublasGemmStridedBatchedEx(
-                rt->cublas[gpu_slot], CUBLAS_OP_N, CUBLAS_OP_N,
-                128, 64, 64, &one,
-                d_RHS_U16, CUDA_R_16F, 128, 64 * 128,
-                d_T16,     CUDA_R_16F, 64,  64 * 64,
-                &zero, d_Utilde32, CUDA_R_32F, 128, 64 * 128,
-                nch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
-            );
-
-            // Step WY-5: Inter-chunk state scan (ONLY nc <= 8 steps, 48 heads batched per step!)
-            const size_t s_elems = (size_t)48 * 128 * 128;
-            const size_t chunk_elems = (size_t)48 * 64 * 128;
-            for (int c = 0; c < nc; ++c) {
-                size_t c_off = (size_t)c * chunk_elems;
-                half*  W16_c     = d_W16 + c_off;
-                float* Utilde_c  = d_Utilde32 + c_off;
-                half*  Ucorr16_c = d_Ucorr16 + c_off;
-                half*  Qsc16_c   = d_Qsc16 + c_off;
-                half*  Ksc16_c   = d_Ksc16 + c_off;
-                float* O32_c     = d_O32 + c_off;
-
-                qd_gdn_f32_to_fp16_kernel<<<(unsigned)((s_elems + 255) >> 8), 256, 0, st>>>(ssm_state, d_S16, s_elems);
-
-                // U_corr = U_tilde - W @ S
-                cublasGemmStridedBatchedEx(
-                    rt->cublas[gpu_slot], CUBLAS_OP_N, CUBLAS_OP_N,
-                    128, 64, 128, &neg_one,
-                    d_S16, CUDA_R_16F, 128, 128 * 128,
-                    W16_c, CUDA_R_16F, 128, 64 * 128,
-                    &one, Utilde_c, CUDA_R_32F, 128, 64 * 128,
-                    48, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
-                );
-                qd_gdn_f32_to_fp16_kernel<<<(unsigned)((chunk_elems + 255) >> 8), 256, 0, st>>>(Utilde_c, Ucorr16_c, chunk_elems);
-
-                // O_inter = Q_sc @ S
-                cublasGemmStridedBatchedEx(
-                    rt->cublas[gpu_slot], CUBLAS_OP_N, CUBLAS_OP_N,
-                    128, 64, 128, &one,
-                    d_S16,   CUDA_R_16F, 128, 128 * 128,
-                    Qsc16_c, CUDA_R_16F, 128, 64 * 128,
-                    &zero, O32_c, CUDA_R_32F, 128, 64 * 128,
-                    48, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
-                );
-
-                // S = exp(Gamma_last) * S + K_sc^T @ U_corr
-                qd_gdn_scale_state_kernel<<<(unsigned)((s_elems + 255) >> 8), 256, 0, st>>>(ssm_state, d_g_last + c * 48, 48);
-                cublasGemmStridedBatchedEx(
-                    rt->cublas[gpu_slot], CUBLAS_OP_N, CUBLAS_OP_T,
-                    128, 128, 64, &one,
-                    Ucorr16_c, CUDA_R_16F, 128, 64 * 128,
-                    Ksc16_c,   CUDA_R_16F, 128, 64 * 128,
-                    &one, ssm_state, CUDA_R_32F, 128, 128 * 128,
-                    48, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
-                );
-            }
-
-            // Step WY-6: Intra-chunk output O += P @ U_corr (ALL nc*48 chunks in ONE HMMA.884 GEMM!)
-            cublasGemmStridedBatchedEx(
-                rt->cublas[gpu_slot], CUBLAS_OP_N, CUBLAS_OP_N,
-                128, 64, 64, &one,
-                d_Ucorr16, CUDA_R_16F, 128, 64 * 128,
-                d_P16,     CUDA_R_16F, 64,  64 * 64,
-                &one, d_O32, CUDA_R_32F, 128, 64 * 128,
-                nch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP
-            );
-
-            size_t sub_elems = (size_t)nch * 64 * 128;
-            qd_gdn_wy_unpack_out_kernel<<<(unsigned)((sub_elems + 255) >> 8), 256, 0, st>>>(d_O32, out, m_done, nc);
-            m_done += nc * 64;
-        }
-
-        // Exact recurrent tail for any M % 64 remainder tokens!
-        int rem = M - m_done;
-        if (rem > 0) {
-            qd_exp_inplace_f32_kernel<<<(rem * 48 + 255) >> 8, 256, 0, st>>>((float*)alpha_raw + (size_t)m_done * 48, rem * 48);
-            qd_gdn_recurrent_step_kernel<<<num_heads * 4, 256, 0, st>>>(
-                qkv + (size_t)m_done * qkv_stride,
-                alpha_raw + (size_t)m_done * 48,
-                beta_raw + (size_t)m_done * 48,
-                ssm_state,
-                out + (size_t)m_done * 6144,
-                rem, num_heads, head_dim, qk_groups
-            );
-        }
-    } else {
-        qd_gdn_prep_decay_beta_kernel<<<(M * num_heads + 255) >> 8, 256, 0, st>>>(
-            (float*)alpha_raw, (float*)beta_raw, ssm_a, ssm_dt_bias, M, num_heads, 0
-        );
-        qd_gdn_recurrent_step_kernel<<<num_heads * 4, 256, 0, st>>>(
-            qkv, alpha_raw, beta_raw, ssm_state, out, M, num_heads, head_dim, qk_groups
-        );
-    }
+    // 2. 192-block Column-Split 2-Barrier Recurrent GDN (100% 80-SM saturation, 0 cuBLAS overhead, 0-spill!)
+    qd_gdn_prep_decay_beta_kernel<<<(M * num_heads + 255) >> 8, 256, 0, st>>>(
+        (float*)alpha_raw, (float*)beta_raw, ssm_a, ssm_dt_bias, M, num_heads
+    );
+    qd_gdn_recurrent_step_kernel<<<num_heads * 4, 256, 0, st>>>(
+        qkv, alpha_raw, beta_raw, ssm_state, out, M, num_heads, head_dim, qk_groups
+    );
 
     // 3. Post-pass: parallel per-head RMSNorm * ssm_norm_w * sigmoid(gate) + fused d_x_fp16 write for out_w!
     half* out_x16 = (M >= 16 && rt->d_x_fp16[gpu_slot] && (size_t)M * (size_t)num_heads * (size_t)head_dim <= rt->x_fp16_elems)
@@ -3316,7 +2976,7 @@ int qd_gdn_recurrent_step_batch(
 
     qd_gdn_prep_qk_kernel<<<B * 2 * qk_groups, 128, 0, st>>>((float*)qkv, B, head_dim, qk_groups, qkv_stride);
     qd_gdn_prep_decay_beta_kernel<<<(B * num_heads + 255) >> 8, 256, 0, st>>>(
-        (float*)alpha_raw, (float*)beta_raw, ssm_a, ssm_dt_bias, B, num_heads, 0
+        (float*)alpha_raw, (float*)beta_raw, ssm_a, ssm_dt_bias, B, num_heads
     );
     dim3 grid((unsigned)(num_heads * 4), (unsigned)B);
     qd_gdn_recurrent_step_batch_kernel<<<grid, 256, 0, st>>>(
@@ -5113,7 +4773,7 @@ int qd_gdn_recurrent_step_batch_spec(
 
     qd_gdn_prep_qk_kernel<<<M * 2 * qk_groups, 128, 0, st>>>((float*)qkv, M, head_dim, qk_groups, qkv_stride);
     qd_gdn_prep_decay_beta_kernel<<<(M * num_heads + 255) >> 8, 256, 0, st>>>(
-        (float*)alpha_raw, (float*)beta_raw, ssm_a, ssm_dt_bias, M, num_heads, 0
+        (float*)alpha_raw, (float*)beta_raw, ssm_a, ssm_dt_bias, M, num_heads
     );
     dim3 grid((unsigned)(num_heads * 4), (unsigned)B);
     qd_gdn_recurrent_step_batch_spec_kernel<<<grid, 256, 0, st>>>(
@@ -5321,7 +4981,7 @@ int qd_gdn_recurrent_step_tree_f16s(
     int qkv_stride = 2 * qk_groups * head_dim + num_heads * head_dim;
     qd_gdn_prep_qk_kernel<<<M * 2 * qk_groups, 128, 0, st>>>((float*)qkv, M, head_dim, qk_groups, qkv_stride);
     qd_gdn_prep_decay_beta_kernel<<<(M * num_heads + 255) >> 8, 256, 0, st>>>(
-        (float*)alpha_raw, (float*)beta_raw, ssm_a, ssm_dt_bias, M, num_heads, 0
+        (float*)alpha_raw, (float*)beta_raw, ssm_a, ssm_dt_bias, M, num_heads
     );
     qd_gdn_recurrent_step_tree_f16s_kernel<<<num_heads * 4, 256, 0, st>>>(
         qkv, alpha_raw, beta_raw, ssm_state, ssm_snaps_f16, d_meta, out, M, num_heads, head_dim, qk_groups

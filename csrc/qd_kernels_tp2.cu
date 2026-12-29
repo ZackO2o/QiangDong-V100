@@ -83,19 +83,6 @@ qd_add_fp16_to_f32_kernel(float* __restrict__ dst, const half* __restrict__ src,
     }
 }
 
-__global__ void __launch_bounds__(256)
-qd_reduce_two_pinned_f32_kernel(
-    float* __restrict__ out_gpu,
-    const float* __restrict__ h0,
-    const float* __restrict__ h1,
-    int count
-) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) {
-        out_gpu[i] = h0[i] + h1[i];
-    }
-}
-
 // Fast HBM2 STREAM & WMMA kernels for `qiangdong probe` / self-bench
 __global__ void __launch_bounds__(256)
 qd_bench_stream_u4_kernel(uint4* __restrict__ dst, const uint4* __restrict__ src, size_t n) {

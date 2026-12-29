@@ -524,17 +524,6 @@ int qd_argmax_f32(
 
 // Zero-Wait Background Dual-PCIe Cold Expert Layer Prefetcher (Exploit #1!)
 // Streams ALL ~120 cold experts of Layer L into GPU 0 & GPU 1 HBM2 during GPU 0's idle 21.8 ms PCIe window!
-typedef struct QdPrefetchColdBuffers {
-    void* d_gate[2];
-    void* d_up[2];
-    void* d_down[2];
-    int   max_slots_per_gpu;
-} QdPrefetchColdBuffers;
-
-
-int qd_prefetch_cold_wait(QdRuntimeHandle* rt);
-
-
 // 7-Launch Dual-Stream Fused [Gate; Up] N=1280 Volta cuBLAS HMMA.884 MoE Expert Runner
 int qd_moe_run_expert_fused_hmma(
     QdRuntimeHandle* rt,

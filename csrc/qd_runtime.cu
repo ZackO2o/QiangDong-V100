@@ -583,35 +583,6 @@ extern "C" int qd_dispatch_moe_interleaved_dual_gpu(
 }
 
 // =========================================================================
-// EXPLOIT #1: ZERO-WAIT BACKGROUND DUAL-PCIe COLD EXPERT LAYER PREFETCHER
-// Streams ALL ~120 cold experts of Layer L into GPU 0 & GPU 1 HBM2 VRAM
-// concurrently during GPU 0's 21.8 ms gr + gdn/qsa + shexp compute window!
-// =========================================================================
-struct QdPrefetchWorkerState {
-    std::thread th[2];
-    bool active[2] = {false, false};
-    int32_t eids[2][128];
-    int counts[2] = {0, 0};
-};
-static QdPrefetchWorkerState g_pref_state;
-
-extern "C" int qd_prefetch_cold_wait(QdRuntimeHandle* rt) {
-    if (!rt) return -1;
-    for (int g = 0; g < 2; ++g) {
-        if (g_pref_state.active[g]) {
-            if (g_pref_state.th[g].joinable()) g_pref_state.th[g].join();
-            g_pref_state.active[g] = false;
-            cudaSetDevice(rt->gpu_ids[g]);
-            // Ensure compute_stream[g] waits on GPU for pref_done[g] (ZERO CPU stall if DMA still draining!)
-            cudaStreamWaitEvent(rt->compute_streams[g], rt->pref_done[g], 0);
-            // Also sync final pin_half DMA if overflow cold path might touch h_cold_pin immediately
-            cudaEventSynchronize(rt->pref_done[g]);
-        }
-    }
-    return 0;
-}
-
-// =========================================================================
 // v16.0-B DUAL-GPU EVENT-DAG & SINGLE-GPU CUDA GRAPH CAPTURE / REPLAY
 // =========================================================================
 extern "C" int qd_graph_begin_capture(QdRuntimeHandle* rt, int gpu_slot) {

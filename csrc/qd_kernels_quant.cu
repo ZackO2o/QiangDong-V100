@@ -1310,51 +1310,6 @@ qd_sample_batch_gumbel_stage2_kernel(
     if (tid == 0) out_toks[m] = best_id;
 }
 
-// High-Occupancy 40xM-Block Coalesced Split-K N=4 F32 Dot Kernel for M=1..8 Decode/Verify!
-// Grid: dim3(40, M) x 64 threads -> 200 blocks at M=5 (100% 80-SM saturation on Volta!)
-__global__ void __launch_bounds__(64)
-qd_gemm_f32_n4_m1_sk_kernel(
-    const float* __restrict__ W, // [4, K]
-    const float* __restrict__ X, // [M, K]
-    float* __restrict__ Y,       // [M, 4] (zeroed beforehand when add_to_y == 0)
-    int K, float scale
-) {
-    int k4 = blockIdx.x * 64 + threadIdx.x;
-    int m  = blockIdx.y;
-    int n4 = K >> 2;
-    const float4* x4_p = (const float4*)(X + (size_t)m * K);
-    const float4* w0 = (const float4*)(W);
-    const float4* w1 = (const float4*)(W + K);
-    const float4* w2 = (const float4*)(W + 2 * K);
-    const float4* w3 = (const float4*)(W + 3 * K);
-
-    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (int i = k4; i < n4; i += gridDim.x * 64) {
-        float4 xv = __ldg(&x4_p[i]);
-        float4 v0 = qd_ldcs_f4(&w0[i]);
-        float4 v1 = qd_ldcs_f4(&w1[i]);
-        float4 v2 = qd_ldcs_f4(&w2[i]);
-        float4 v3 = qd_ldcs_f4(&w3[i]);
-        a0 = fmaf(xv.x, v0.x, fmaf(xv.y, v0.y, fmaf(xv.z, v0.z, fmaf(xv.w, v0.w, a0))));
-        a1 = fmaf(xv.x, v1.x, fmaf(xv.y, v1.y, fmaf(xv.z, v1.z, fmaf(xv.w, v1.w, a1))));
-        a2 = fmaf(xv.x, v2.x, fmaf(xv.y, v2.y, fmaf(xv.z, v2.z, fmaf(xv.w, v2.w, a2))));
-        a3 = fmaf(xv.x, v3.x, fmaf(xv.y, v3.y, fmaf(xv.z, v3.z, fmaf(xv.w, v3.w, a3))));
-    }
-    a0 = qd_warp_sum(a0); a1 = qd_warp_sum(a1);
-    a2 = qd_warp_sum(a2); a3 = qd_warp_sum(a3);
-    __shared__ float smem[4][2];
-    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (lane == 0) {
-        smem[0][wid] = a0; smem[1][wid] = a1;
-        smem[2][wid] = a2; smem[3][wid] = a3;
-    }
-    __syncthreads();
-    if (threadIdx.x < 4) {
-        int r = threadIdx.x;
-        atomicAdd(&Y[(size_t)m * 4 + r], (smem[r][0] + smem[r][1]) * scale);
-    }
-}
-
 // Deterministic Zero-AtomicAdd Multi-Token Split-K=32 N=4 F32 Dot (hc_attn_inject / hc_ffn_inject!)
 // Reads W[4, K] ONCE across all MT=1..8 tokens (4x-8x less HBM2 traffic!), 0 cudaMemset, 0 atomicAdd, 0 spills!
 template <int MT>
@@ -2016,71 +1971,6 @@ qd_gemv_f16_mt_kernel(
     }
 }
 
-// 8-Rows/Block SMEM-Tiled F16 Multi-Token GEMV (N >= 256, K % 256 == 0, TM = 2..12 -> 8x less X L2 traffic on 512x2560 MoE Router!)
-template <int TM>
-__global__ void __launch_bounds__(256)
-qd_gemv_f16_smem_mt_kernel(
-    const uint16_t* __restrict__ W,
-    const float* __restrict__ X,
-    float* __restrict__ Y,
-    int N, int K, float scale, int add_to_y
-) {
-    int tid  = threadIdx.x;
-    int wid  = tid >> 5;
-    int lane = tid & 31;
-    int row  = (blockIdx.x << 3) + wid;
-    bool valid = (row < N);
-    int safe_row = valid ? row : (N - 1);
-
-    int n8 = K >> 3;
-    int n4 = K >> 2;
-    int tiles = K >> 8;
-    const uint4*  w_row  = ((const uint4*)W) + (size_t)safe_row * n8;
-    const float4* x_base = (const float4*)X;
-
-    __shared__ float4 s_x[TM][64];
-    float acc[TM];
-    #pragma unroll
-    for (int t = 0; t < TM; ++t) acc[t] = 0.0f;
-
-    #pragma unroll 1
-    for (int b = 0; b < tiles; ++b) {
-        if (b > 0) __syncthreads();
-        #pragma unroll
-        for (int idx = tid; idx < TM * 64; idx += 256) {
-            int t = idx >> 6;
-            int c = idx & 63;
-            s_x[t][c] = __ldg(&x_base[(size_t)t * n4 + (b << 6) + c]);
-        }
-        __syncthreads();
-
-        uint4 wv = __ldg(&w_row[(b << 5) + lane]);
-        float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&wv.x));
-        float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&wv.y));
-        float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&wv.z));
-        float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&wv.w));
-        int c0 = lane << 1;
-        #pragma unroll
-        for (int t = 0; t < TM; ++t) {
-            float4 x0 = s_x[t][c0];
-            float4 x1 = s_x[t][c0 + 1];
-            float a = fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x0.z, fmaf(f1.y, x0.w, acc[t]))));
-            acc[t]  = fmaf(f2.x, x1.x, fmaf(f2.y, x1.y, fmaf(f3.x, x1.z, fmaf(f3.y, x1.w, a))));
-        }
-    }
-
-    if (valid) {
-        #pragma unroll
-        for (int t = 0; t < TM; ++t) {
-            float tot = qd_warp_sum(acc[t]) * scale;
-            if (lane == 0) {
-                size_t idx = (size_t)t * N + row;
-                Y[idx] = add_to_y ? (Y[idx] + tot) : tot;
-            }
-        }
-    }
-}
-
 // Ultra-fast 128-bit vectorized Q8_0_SOA -> FP16 dequant (LDG.E.128 + 2x STG.E.128 -> 3x faster Prefill!)
 __global__ void __launch_bounds__(256)
 qd_dequant_q8_0_soa_to_fp16_kernel(
@@ -2211,69 +2101,9 @@ qd_dequant_bf16_to_fp16_kernel(const uint16_t* __restrict__ src, half* __restric
 
 // =========================================================================
 // PART C: ZERO-ALLOC FUSED MULTI-TOKEN MMQ (TILE_M = 8 IN PURE REGISTERS!)
-// Reads Q4_K / Q5_1 weights ONCE per 8 tokens -> 0 FP16 HBM2 round-trips,
+// Reads Q5_1 weights ONCE per 8 tokens -> 0 FP16 HBM2 round-trips,
 // 0 cuBLAS host dispatch overhead, 100% 0-Spill Volta sm_70 SASS!
 // =========================================================================
-
-__global__ void __launch_bounds__(128)
-qd_mmq_q4_k_m8_kernel(
-    const QdBlockQ4_K* __restrict__ W,
-    const float* __restrict__ X,
-    float* __restrict__ Y,
-    int M, int N, int K, float scale, int add_to_y
-) {
-    int warp_id = (blockIdx.x * 4) + (threadIdx.x >> 5);
-    int lane    = threadIdx.x & 31;
-    int row     = warp_id % N;
-    int m_tile  = warp_id / N;
-    int m0      = m_tile * 8;
-    if (m0 >= M) return;
-
-    int nb = K >> 8;
-    const QdBlockQ4_K* w_row = W + (size_t)row * nb;
-
-    // Precompute clamped token row pointers in registers (avoids dynamic indexing -> 0 spills!)
-    const float* xp[8];
-    #pragma unroll
-    for (int t = 0; t < 8; ++t) {
-        int tm = (m0 + t < M) ? (m0 + t) : (M - 1);
-        xp[t] = X + (size_t)tm * K;
-    }
-
-    float acc[8];
-    #pragma unroll
-    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
-
-    for (int b = 0; b < nb; ++b) {
-        const QdBlockQ4_K* blk = w_row + b;
-        float d    = qd_f16_bits_to_f32(__ldg(&blk->d));
-        float dmin = qd_f16_bits_to_f32(__ldg(&blk->dmin));
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            uint8_t sc0, m0s, sc1, m1s;
-            qd_get_scale_min_k4(2 * j,     blk->scales, sc0, m0s);
-            qd_get_scale_min_k4(2 * j + 1, blk->scales, sc1, m1s);
-            uint8_t qbyte = __ldg(&blk->qs[j * 32 + lane]);
-            float w0 = d * (float)sc0 * (float)(qbyte & 0x0Fu) - dmin * (float)m0s;
-            float w1 = d * (float)sc1 * (float)(qbyte >> 4)    - dmin * (float)m1s;
-            int base_k = (b << 8) + j * 64 + lane;
-            #pragma unroll
-            for (int t = 0; t < 8; ++t) {
-                acc[t] = fmaf(w0, __ldg(&xp[t][base_k]),      acc[t]);
-                acc[t] = fmaf(w1, __ldg(&xp[t][base_k + 32]), acc[t]);
-            }
-        }
-    }
-
-    #pragma unroll
-    for (int t = 0; t < 8; ++t) {
-        float v = qd_warp_sum(acc[t]) * scale;
-        if (lane == 0 && (m0 + t) < M) {
-            size_t idx = (size_t)(m0 + t) * N + row;
-            Y[idx] = add_to_y ? (Y[idx] + v) : v;
-        }
-    }
-}
 
 __global__ void __launch_bounds__(128)
 qd_mmq_q5_1_m8_kernel(
