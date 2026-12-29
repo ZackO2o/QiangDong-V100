@@ -18,14 +18,14 @@ Unlike Hopper/Blackwell (`sm_90`/`sm_120a`) or NVLink SXM clusters, a commodity 
 
 ---
 
-## 2. Zero-Crate Pure Rust Workspace (`RUSTFLAGS='-D warnings'`, `25/25` Tests)
+## 2. Zero-Crate Pure Rust Workspace (`RUSTFLAGS='-D warnings'`, `26/26` Tests)
 
 | Crate | Responsibility |
 | :--- | :--- |
 | `qd-core` | Model configs (`Qwen4ExpConfig`, `Hy41Config`), GGML/SOA dtype byte-math, exclusive memory planner, RFC 8259 JSON parser/serializer |
 | `qd-io` | Zero-copy Linux `mmap` (`MADV_HUGEPAGE` THP), multi-shard GGUF v3, sidecar auto-discovery (`DFly2.1`, `engram-IQ4_NL`, `mmproj`), Safetensors |
 | `qd-tokenizer` | Pure-Rust Byte-Level BPE (`qwen35` + `hy_v4`), UTF-8 streaming decoder, native tool-call & `preserved_thinking` chat templates |
-| `qd-kernels` | Safe FFI bridge to `libqd_cuda.a` (**`785 / 785`** live Volta `sm_70` kernels verified `0 B stack / 0 B spill`, `0` unused wrappers) |
+| `qd-kernels` | Safe FFI bridge to `libqd_cuda.a` (**`821 / 821`** live Volta `sm_70` kernels verified `0 B stack / 0 B spill`, `195/195` live FFI functions) |
 | `qd-spec` | 12-Node `DualConfTreeGate` renewal-rate tree controller, Closed-Form Dinkelbach + Online PAV, TAGE/RAS/SAM/6-Gram hybrid drafter, strict `TVD=0` Stateless Gumbel-Max sampler, `ThinkingGuard` + code-fence-aware `BilingualSoftLoopGuard` |
 | `qd-model` | Dual-architecture execution engines: **`qwen4exp`** (`Swift-1.5-Qwen3.8-Flash-Next` + `Qwen3-VL` + `12-Node TreeWY MTP`) and **`hy_v4_flash`** (`Hy4.1-flash-Unbound-v1.0` + `SigLIP2` + `DFly2.1`) |
 | `qd-cli` | Unified `qiangdong` binary (`probe`, `inspect`, `plan`, `run`, `bench`, `serve` OpenAI + Anthropic HTTP/1.1 + SSE + `/tokenize` + `/detokenize` + `/v1/messages/count_tokens`) |
@@ -48,10 +48,10 @@ Unlike Hopper/Blackwell (`sm_90`/`sm_120a`) or NVLink SXM clusters, a commodity 
 4. **Zero-PCIe VRAM L1 Prefix Cache + `62%` Asymmetric Dual-GPU Prefill Split**:
    - Retains `vram_l1_slots = 2` FP16 GDN + PLE prefix snapshots in HBM2 (`0.06 ms` D2D restore vs `6 ms` PCIe H2D) plus `slot_kv_state` append-only QSA KV skip.
    - Extends invariant early prefix boundary detection past `# Tools` and `<|im_start|>user\n`, pairs with `62%` asymmetric dual-GPU prefill chunk splitting (`99.4%` GPU 0 / GPU 1 overlap) and dedicated `prefill_graphs` cache — cutting Agent `2.5K # Tools` New-Session TTFT to **`49.5 ms`** (**`31.7×`**) and 32K Multi-Turn Follow-up TTFT (`<think>` stripped) to **`200.2 ms`** (**`66.9×`**).
-5. **Zero-Copy Layer-1 PLE N-Gram Memory (`28.8 GB` mmap) + Per-KV-Head cuBLAS `qb=1024 kv=2048` Skip-Rescale QSA Prefill + Native `YaRN=1.00x` (`<=262K`) & BF16 `output_hc_*`**:
-   - Wires the full `per_layer_token_embd.weight` (`IQ4_NL`, 16 heads × 160 dim, EOS-cut 2/3-gram prime-modulo hash) with fused `qd_ple_gate_norm_kernel` and dilated causal depthwise Conv1D (`kern=4, dilation=3, hist=9`, rollback-snapshotted + VRAM L1 parked) using only ~85 MiB GPU 0 VRAM.
-   - Replaces multi-pass QSA prefill with single-chunk per-KV-head cuBLAS `qb=1024 kv=2048` + skip-rescale (`alpha == 1.0f` skips `o_run` HBM2 traffic on ~99% of tiles), hitting **`2,766.8 tok/s`** at `24.9K`, **`2,314.5 tok/s`** at `60K` (100% NIAH recall), and **`1,519.4 tok/s`** at `132K`.
-   - Applies exact `YaRN=1.00x` RoPE on native `<= 262K` context (applying `mscale` strictly to the 64 rotated dims when `> 262K`) and preserves `output_hc_down/up` in exact native BF16.
+5. **Native 48-Tensor QSA Block-Sparse Top-512 Indexer (`34 B/tok`) + 128-bit MT-BF16 GEMV + Zero-Copy Layer-1 PLE (`28.8 GB` mmap)**:
+   - Wires the full `per_layer_token_embd.weight` (`IQ4_NL`, cached raw mmap slice + Linux `MADV_HUGEPAGE` THP + ping-pong pinned DMA `h_emb_pin`/`h_ple_pin`), 128-bit `uint4` Multi-Token `BF16` GEMV (`qd_gemv_bf16_mt_kernel<1..12>` & `sk4`, verified `max_err <= 2.24e-5`), and `2K` 2-chunk prefill splitting (`1,907.5 tok/s`, `+7.0%`).
+   - Loads all 48 native `blk.{3,7,...,47}.indexer.{q_proj,k_proj,q_norm,k_norm}` tensors (`19.2 MiB/GPU`) + `34 B/tok` pooled `Q8_0` indexer cache (`102 MiB/GPU` for full 512K ctx): dense per-KV-head cuBLAS HMMA (`qb=1024 kv=2048`) serves `<= 28K` (`2,864.7 tok/s` @ `16K`, `2,797.7 tok/s` @ `24.9K`), switching cleanly above `28K` to zero-sync 2-pass IEEE-754 Radix Top-512 (`QB_S=512`) + 1:1 thread-mapped 12-token block-level skip-rescale `__dp4a` GQA-12 sparse prefill (**`2,505.8 tok/s`** @ `64K`, **`1,999.4 tok/s`** @ `132K`, **`+45.6%`** vs dense, **100% NIAH recall at 16K/64K/132K**!) and CUDA-Graphed sparse decode (**`60.8–62.7 tok/s`** @ `64K`!).
+   - Applies exact `YaRN=1.00x` RoPE on native `<= 262K` context and enforces interrupted-history & 2-tool ping-pong loop protection across OpenAI + Anthropic + SSE (`6/6` live PASS).
 
 ---
 
@@ -72,7 +72,7 @@ Unlike Hopper/Blackwell (`sm_90`/`sm_120a`) or NVLink SXM clusters, a commodity 
 ## 5. Strict Quality & Verification Gates
 
 Every build executes `scripts/build_v100.sh`, enforcing:
-1. **`scripts/audit_sass.sh`**: `cuobjdump --dump-sass` across `target/libqd_cuda.a` — **`785 / 785` Volta `sm_70` kernels MUST report `0` `LDL` and `0` `STL` local/stack spill instructions** (`0` dead/unlaunched kernels, `0` `nvcc` warnings).
+1. **`scripts/audit_sass.sh`**: `cuobjdump --dump-sass` across `target/libqd_cuda.a` — **`821 / 821` Volta `sm_70` kernels MUST report `0` `LDL` and `0` `STL` local/stack spill instructions** (`0` dead/unlaunched kernels, `0` `nvcc` warnings).
 2. **`RUSTFLAGS='-D warnings' cargo build --release --workspace`**: Zero Rust warnings, zero external crates.
-3. **`cargo test --release --workspace`**: **`25 / 25`** unit tests PASS.
+3. **`cargo test --release --workspace`**: **`26 / 26`** unit tests PASS.
 4. **Live Production QA (`56 / 56`)**: 18-scenario gauntlet (code, math, SVG, strict JSON, streaming & multi-tool calls, Anthropic thinking, vision JPEG/BMP/RGBA, 32K C4 stress, RFC 9112 smuggling) + 16-scenario agentic/tool suite + 12-scenario edge-case suite + 10-scenario real-user E2E workflow.

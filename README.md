@@ -8,11 +8,11 @@
 
 **Volta Never Dies. Pure-Rust + Native `sm_70` CUDA Inference Engine Built From Scratch for Dual Tesla V100-32GB.**
 
-*338.8 tok/s C4 Concurrent · 192.4 tok/s C1 JSON / 147.8 tok/s Code / 92.3 tok/s Prose (w/ 28.8GB PLE) · 54.7 ms Agent TTFT · 2,766.8 tok/s 24.9K / 2,314.5 tok/s 60K / 1,519.4 tok/s 132K Prefill · 1,048,576 (1M) Context · 100.0% Hot MoE · 785 / 785 Zero-Spill SASS · Zero External Rust Crates*
+*387.2 tok/s C4 JSON / 323.7 tok/s C4 Code · 222.0 tok/s C1 JSON / 169.0 tok/s Code / 101.3 tok/s Prose (w/ 28.8GB PLE) · 55.2 ms Agent TTFT · 2,864.7 tok/s 16K / 2,505.8 tok/s 64K / 1,999.4 tok/s 132K Prefill · 60.8–62.7 tok/s @ 64K Decode · 1M Context · 821 / 821 Zero-Spill SASS*
 
 <p>
   <a href="https://github.com/ZackO2o/QiangDong-V100/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/Release-v1.0.0-F5B700?style=for-the-badge&logo=github" alt="Release v1.0.0"/></a>
-  <img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20(785%2F785%200--Spill)-00E5FF?style=for-the-badge&logo=nvidia&logoColor=000" alt="Volta sm_70"/>
+  <img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20(821%2F821%200--Spill)-00E5FF?style=for-the-badge&logo=nvidia&logoColor=000" alt="Volta sm_70"/>
   <img src="https://img.shields.io/badge/Rust-Zero%20External%20Crates-F97316?style=for-the-badge&logo=rust&logoColor=fff" alt="Pure Rust"/>
   <img src="https://img.shields.io/badge/Context-512K%20%2F%201M%20Native-10B981?style=for-the-badge" alt="512K / 1M Context"/>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-A855F7?style=for-the-badge" alt="MIT + NO CLAUDE License"/></a>
@@ -33,7 +33,7 @@
 >
 > **We disagreed — and wrote an inference engine from bare metal.**
 >
-> **QiangDong-V100 `v1.0.0`** turns **two affordable Tesla V100 PCIe 32GB GPUs** on an old Dual-Socket X99 workstation into a **lightweight, dual-architecture (`Swift-1.5-Qwen3.8-Flash-Next` + `Hy4.1`) production inference powerhouse**: up to **`338.8 tok/s` C4 concurrent (`84.7 tok/s/user`)**, **`192.4 tok/s` C1 JSON / `147.8 tok/s` Code / `92.3 tok/s` Prose** (with full 28.8 GB Layer-1 PLE n-gram memory active), **`54.7 ms` Agent `2.5K` TTFT**, **`2,766.8 tok/s` `24.9K` / `1,519.4 tok/s` `132K` cold prefill**, **`1,048,576` (1M) native context**, **`100.0%` Hot MoE in HBM2**, **zero external Rust crates**, **`0` dead wrappers / `0` unlaunched kernels**, and **`785 / 785` live Volta `sm_70` kernels verified at `0 bytes stack / 0 bytes register spill`**.
+> **QiangDong-V100 `v1.0.0`** turns **two affordable Tesla V100 PCIe 32GB GPUs** on an old Dual-Socket X99 workstation into a **lightweight, dual-architecture (`Swift-1.5-Qwen3.8-Flash-Next` + `Hy4.1`) production inference powerhouse**: up to **`387.2 tok/s` C4 JSON / `323.7 tok/s` C4 Code**, **`222.0 tok/s` C1 JSON / `169.0 tok/s` Code / `101.3 tok/s` Prose** (with full 28.8 GB Layer-1 PLE n-gram memory active), **`55.2 ms` Agent 3K warm TTFT**, **`2,864.7 tok/s` `16K` / `2,797.7 tok/s` `24.9K` / `2,505.8 tok/s` `64K` / `1,999.4 tok/s` `132K` cold prefill** (via native 48-tensor QSA Block-Sparse Top-512 indexing, **`60.8–62.7 tok/s` @ 64K decode**), **`1,048,576` (1M) native context**, **`100.0%` Hot MoE in HBM2**, **zero external Rust crates**, **`0` dead wrappers / `0` unlaunched kernels**, and **`821 / 821` live Volta `sm_70` kernels verified at `0 bytes stack / 0 bytes register spill`**.
 
 ---
 
@@ -41,14 +41,14 @@
 
 | Headline Metric | Verified Result (`2× V100 PCIe 32GB`) | Engineering Mechanism |
 | :--- | :--- | :--- |
-| **Qwen3.8-Flash C4 Concurrent (`4×256`)** | **`338.8 tok/s`** (`84.7 tok/s/user` peak) · **`309.0 tok/s`** (20-req soak avg) | 4-Token Shared-Expert Dedup (`base+=4`) + 12-Node `TreeWY` |
-| **Qwen3.8-Flash C1 Single-Stream (`PLE=1L`)** | **Prose `92.3`** · **Code `147.8`** · **JSON `192.4 tok/s`** (`T=0.6`, `TVD=0`) | 28.8 GB Layer-1 PLE + Native BF16 `output_hc_*` + 12-Node `TreeWY` |
-| **Qwen3.8-Flash Vision & `>8K` Long-Ctx** | **Vision `150.9 tok/s`** · **`14.3K` Ctx `140.1 tok/s`** (Warm **`45.0 ms`**) | Qwen3-VL + HMMA.884 FA2 (`M>=16`) + Single-Entry LRU Graphs |
-| **Zero-PCIe VRAM L1 Prefix Reuse** | **Agent `2.5K # Tools` `46.9 ms`** (`40.5×`) · **`32K` Turn-2 `200.2 ms`** (`66.9×`) | 2-Slot VRAM L1 Cache + `62%` Asymmetric Split (`99.4%` overlap) |
-| **Qwen3.8-Flash Cold Prefill + NIAH** | **`24.9K`: `2,766.8 tok/s`** · **`60K`: `2,314.5 tok/s`** · **`132K`: `1,519.4 tok/s`** (100% NIAH) | Per-KV-Head cuBLAS `qb=1024 kv=2048` Skip-Rescale + Layer-1 PLE + Exact `YaRN=1.00x` |
+| **Qwen3.8-Flash C4 Concurrent (`4×256`)** | **JSON `387.2 tok/s`** (`96.8/u`) · **Code `323.7 tok/s`** (`80.9/u`) · **Prose `223.4 tok/s`** | 4-Token MoE Dedup + 128-bit MT-BF16 GEMV + 12-Node `TreeWY` |
+| **Qwen3.8-Flash C1 Single-Stream (`PLE=1L`)** | **Prose `101.3`** · **Code `169.0`** · **JSON `203.0 / 222.0 tok/s`** (`TVD=0`) | 28.8 GB mmap Layer-1 PLE (`MADV_HUGEPAGE`) + Vectorized BF16 + `TreeWY` |
+| **Qwen3.8-Flash 64K/132K Sparse & Vision** | **`64K` Decode `60.8–62.7 tok/s`** · **Vision `150.9 tok/s`** · **16K/64K/132K NIAH 100%** | Native 48-Tensor QSA Block-Sparse Top-512 (`34 B/tok`, `102 MiB/GPU`) + Qwen3-VL |
+| **Zero-PCIe VRAM L1 Prefix Reuse** | **Agent `3K` Warm `55.2 ms`** (`34.6×`) · **`32K` Turn-2 `200.2 ms`** (`66.9×`) | VRAM L1 GDN+PLE Cache + Zero-PCIe QSA Skip + `2K` 2-Chunk Split |
+| **Qwen3.8-Flash Cold Prefill (2K → 132K)** | **`2K`: `1,907.5`** · **`16K`: `2,864.7`** · **`24.9K`: `2,797.7`** · **`64K`: `2,505.8`** · **`132K`: `1,999.4 tok/s`** | Dense HMMA (`<=28K`) + Zero-Sync Block-Sparse Top-512 (`>28K`, `+45.6%` @ 132K) |
 | **Hy4.1 1M Context & Full-HD Vision** | **`1,048,576` (1M) `100.0%` Hot MoE** · **`1920×1080` `100%` Verbatim OCR** | `34 B/tok` Pooled Indexer + `8.45 GB` Host-RAM KV + `O(1)` Flash-MHA |
-| **Volta `sm_70` Kernel Craft & Soak** | **`785 / 785` `0 B Stack / 0 B Spill`** · **`25/25`** Unit · **20-Req C4 Soak 0-Err** | Clean-room CUDA 12.4 + Pure Rust (`0` external crates, `0` warnings, `0` dead kernels) |
-| **API Compatibility** | **OpenAI `/v1/chat/completions` + Anthropic `/v1/messages`** | Live SSE, Native Tool Calls, `/tokenize`, Vision Base64/URL, Thinking Guard |
+| **Volta `sm_70` Kernel Craft & Soak** | **`821 / 821` `0 B Stack / 0 B Spill`** · **`26/26`** Unit · **6/6 Loop-Guard PASS** | Clean-room CUDA 12.4 + Pure Rust (`0` external crates, `0` warnings, `0` dead FFI) |
+| **API Compatibility** | **OpenAI `/v1/chat/completions` + Anthropic `/v1/messages`** | Live SSE, Native Tool Calls + Interrupted-Loop Guard, `/tokenize`, Vision Base64/URL |
 
 ---
 
@@ -64,15 +64,15 @@
 
 | Workload | Concurrency | Setting / Context | TTFT / Speedup | **Verified Throughput** | Notes |
 | :--- | :---: | :---: | ---: | ---: | :--- |
-| **C1 Prose (`T=0.0` / `T=0.6`, `TVD=0`)** | `C1` | `256 tok` | — | **`134.3` / `134.5 tok/s`** | 12-Node `TreeWY` (`+2.40 ms/node` slope) |
-| **C1 Code (`T=0.6` Default / HTML / LRU)** | `C1` | `256–1232 tok` | — | **`158.4 – 174.9 tok/s`** | `174.9` default OAI, `166.8` LRU, `162.3` HTML |
-| **C1 Structured JSON (`T=0.0` / `T=0.6`)** | `C1` | `256 tok` | — | **`241.4` / `222.9 tok/s`** | Calibrated `TreeWY` (`K=11`, 0 extra VRAM) |
-| **C4 Concurrent (`4×256`, Default / `T=0.6`)** | `C4` | `4 × 256` | — | **`321.7` / `310.8 tok/s`** | **`80.4 tok/s/user`**, 4-token MoE dedup, 0 soak drift |
-| **C1 Vision (`Qwen3-VL`, `128px`)** | `C1` | Pass 1 / Pass 2 | — | **`145.8` / `150.9 tok/s`** | Native BF16 `mmproj` + live Base64 |
-| **C1 `>8K` Long-Context Decode (`14.3K`)** | `C1` | `14,300 tok` | Warm **`45.0 ms`** | **`140.1 tok/s`** | HMMA.884 FA2 (`M >= 16`) |
-| **Agent `2.5K # Tools` New-Session TTFT** | `C1` | `2,500 tok` | **`46.9 ms`** (`32.9 ms` P2) | **`40.5×` Faster** | Zero-PCIe VRAM L1 (`vram_l1_slots=2`) |
-| **32K Multi-Turn Follow-up (`<think>` strip)** | `C1` | `32,768 tok` | **`200.2 ms`** (`199.9 ms` peak) | **`66.9×` Faster** | Exact invariant prefix boundary reuse |
-| **24.9K / 60K / 132K Cold Prefill + NIAH** | `C1` | `24.9K` / `60K` / `132K` | — | **`2,766.8` / `2,314.5` / `1,519.4 tok/s`** | 100% NIAH (`VOLTA-84219`, `HBM2-59317`) · PLE=1L + `YaRN=1.00x` |
+| **C1 Prose (`EN` / `ZH`, `T=0.0`, `PLE=1L`)** | `C1` | `256 tok` | `114.7 / 103.7 ms` | **`101.3` / `98.5 tok/s`** | 128-bit MT-BF16 + Ping-Pong Pinned DMA + `TreeWY` |
+| **C1 Code / Default Thinking (`T=0.0`)** | `C1` | `256 / 512 tok` | `103.1 / 100.4 ms` | **`169.0` / `128.4 tok/s`** | Pure decode (`158.8` / `125.5` E2E), `TVD=0` |
+| **C1 Structured JSON (`T=0.0` / `T=0.6`)** | `C1` | `256 tok` | `104.6 / 105.8 ms` | **`203.0` / `222.0 tok/s`** | Peak `228.2 tok/s`, calibrated `TreeWY` (`K=11`) |
+| **C2 / C4 Code Concurrent (`2×256` / `4×256`)** | `C2` / `C4` | `512 / 1,024 tok` | `163.1 / 200.7 ms` | **`216.6` / `323.7 tok/s`** | `108.3` / **`80.9 tok/s/user`**, 4-token MoE dedup |
+| **C4 JSON / Prose Concurrent (`4×256`)** | `C4` | `4 × 256` | `211.3 / 187.5 ms` | **`387.2` / `223.4 tok/s`** | **`96.8`** / `55.9 tok/s/user`, zero OOM |
+| **C1 64K Sparse Decode (`128 tok`) & Vision** | `C1` | `64K` / `Qwen3-VL` | — | **`60.8–62.7`** / **`150.9 tok/s`** | CUDA-Graphed `__dp4a` Top-512 sparse decode + BF16 `mmproj` |
+| **Agent `3K` Warm Prefix / `32K` Multi-Turn** | `C1` | `3,023` / `32,768 tok` | **`55.2 ms`** / **`200.2 ms`** | **`34.6×`** / **`66.9×` Faster** | Zero-PCIe VRAM L1 (`vram_l1_slots=1`) + QSA skip |
+| **Cold Prefill (`2K` / `8K` / `16K` / `24.9K`)** | `C1` | `2K–24.9K` | `1.07s` / `3.03s` / `5.60s` / `8.91s` | **`1,907.5` / `2,652.5` / `2,864.7` / `2,797.7 tok/s`** | `2K` 2-chunk split (`+7.0%`) + Dense HMMA (`<=28K`) |
+| **Long Cold Prefill (`64K` / `132K`) + NIAH** | `C1` | `64K` / `132K` | `25.55s` / `66.04s` | **`2,505.8` / `1,999.4 tok/s`** | **`+45.6%`** @ 132K · 100% NIAH (`16K`/`64K`/`132K` PASS) |
 
 ### 2. `Hy4.1-flash-Unbound` — Single-Stream (C1) & Multi-User Concurrency (C2 / C4) (`4×32K`)
 
@@ -120,7 +120,7 @@ QiangDong-V100 is engineered specifically for **commodity Dual-V100 PCIe servers
 | **GPU Topology** | Cross-QPI `SYS` (`GPU 0 → NUMA 0`, `GPU 1 → NUMA 1`, **`P2P = 0`**) | PCIe Gen3 ×16 **`21.18 / 22.13 GB/s`** agg H2D/D2H · Pinned Mailbox **`15.16 µs/hop`** (`2.55×` faster than `cudaMemcpyPeer`) |
 | **CPU** | Dual-Socket Intel Xeon E5 Haswell-EP (X99, `24–32` cores / `48` threads, AVX2+FMA3) | Socket-0 engine pinning + parallel AVX2/FMA3 Engram & `O(N)` LUT host gather |
 | **Host Memory** | **`256 GB` Dual-NUMA DDR3-1333 ECC RAM** (`128 GB` per socket) | Hosts 4L `RAM-IQ4_NL` Engram (`0.00 ms` stall) + **`8.45 GB`** (`3.3%`) for full **1M** Paged `Q8_0` DSA KV |
-| **Software Stack** | Ubuntu Linux · CUDA 12.4 (`nvcc sm_70`) · GCC 13 · Rust Stable | **Zero external Cargo crates** · `RUSTFLAGS='-D warnings'` 0 warnings · **`785/785` 0-spill SASS** |
+| **Software Stack** | Ubuntu Linux · CUDA 12.4 (`nvcc sm_70`) · GCC 13 · Rust Stable | **Zero external Cargo crates** · `RUSTFLAGS='-D warnings'` 0 warnings · **`821/821` 0-spill SASS** |
 
 ---
 

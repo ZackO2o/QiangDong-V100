@@ -8,11 +8,11 @@
 
 **Volta 永不为奴！百分百原创纯 Rust（零第三方 Crate）+ 原生 `sm_70` CUDA 双卡 Tesla V100 旗舰推理引擎**
 
-*C4 四路并发 338.8 tok/s · C1 JSON 192.4 / 代码 147.8 / 散文 92.3 tok/s (全量 28.8GB PLE) · Agent 54.7 ms · 24.9K 2,766.8 / 60K 2,314.5 / 132K 1,519.4 tok/s Prefill · 1M 上下文 · 100.0% 热专家 · 785 / 785 零溢出 SASS*
+*C4 JSON 387.2 / 代码 323.7 tok/s · C1 JSON 222.0 / 代码 169.0 / 散文 101.3 tok/s (全量 28.8GB PLE) · Agent 55.2 ms · 16K 2,864.7 / 64K 2,505.8 / 132K 1,999.4 tok/s Prefill · 64K 解码 60.8–62.7 tok/s · 1M 上下文 · 821 / 821 零溢出 SASS*
 
 <p>
   <a href="https://github.com/ZackO2o/QiangDong-V100/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/Release-v1.0.0-F5B700?style=for-the-badge&logo=github" alt="Release v1.0.0"/></a>
-  <img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20(785%2F785%200--Spill)-00E5FF?style=for-the-badge&logo=nvidia&logoColor=000" alt="Volta sm_70"/>
+  <img src="https://img.shields.io/badge/CUDA-Volta%20sm__70%20(821%2F821%200--Spill)-00E5FF?style=for-the-badge&logo=nvidia&logoColor=000" alt="Volta sm_70"/>
   <img src="https://img.shields.io/badge/Rust-零外部依赖%20Zero%20Crates-F97316?style=for-the-badge&logo=rust&logoColor=fff" alt="Pure Rust"/>
   <img src="https://img.shields.io/badge/Context-512K%20%2F%201M%20原生-10B981?style=for-the-badge" alt="512K / 1M Context"/>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-A855F7?style=for-the-badge" alt="MIT + NO CLAUDE License"/></a>
@@ -33,7 +33,7 @@
 >
 > **我们偏不信邪——直接从零行手搓了一整套裸金属推理引擎！**
 >
-> **QiangDong-V100 `v1.0.0`** 把一台老旧双路 X99 主板上的 **两张高性价比 Tesla V100 PCIe 32GB**，直接压榨成了极简轻量化、原生支持 **`Swift-1.5-Qwen3.8-Flash-Next` + `Hy4.1` 双架构** 的生产级 AI 算力怪兽：四路并发飙至 **`338.8 tok/s`（人均 `84.7 tok/s`）**、单路（全量 28.8 GB Layer-1 PLE 记忆激活）**JSON `192.4` / 代码 `147.8` / 散文 `92.3 tok/s`**、Agent 2.5K 工具热前缀首字 **`54.7 ms`**、`24.9K` / `132K` 冷 Prefill **`2,766.8` / `1,519.4 tok/s`**、支持 **1,048,576（1M）超长上下文** 与 **1920×1080 全高清视觉 OCR**，纯 Rust **零第三方 Crate、零死内核、零死封装、零警告**，**`785 / 785` 个全活用 Volta `sm_70` 内核全部通过 `0 bytes stack / 0 bytes register spill` 严格 SASS 审计！**
+> **QiangDong-V100 `v1.0.0`** 把一台老旧双路 X99 主板上的 **两张高性价比 Tesla V100 PCIe 32GB**，直接压榨成了极简轻量化、原生支持 **`Swift-1.5-Qwen3.8-Flash-Next` + `Hy4.1` 双架构** 的生产级 AI 算力怪兽：四路并发飙至 **JSON `387.2 tok/s`（人均 `96.8`）/ 代码 `323.7 tok/s`（人均 `80.9`）**、单路（全量 28.8 GB Layer-1 PLE 记忆激活）**JSON `222.0` / 代码 `169.0` / 散文 `101.3 tok/s`**、Agent 3K 热前缀首字 **`55.2 ms`**、原生 48 张量 QSA 块稀疏 Top-512 将 **`16K` / `24.9K` / `64K` / `132K` 冷 Prefill 推至 `2,864.7` / `2,797.7` / `2,505.8` / `1,999.4 tok/s`（132K 暴涨 `+45.6%`）**，**64K 长文解码达 `60.8–62.7 tok/s`**，支持 **1,048,576（1M）超长上下文** 与 **1920×1080 全高清视觉 OCR**，纯 Rust **零第三方 Crate、零死内核、零死封装、零警告**，**`821 / 821` 个全活用 Volta `sm_70` 内核全部通过 `0 bytes stack / 0 bytes register spill` 严格 SASS 审计！**
 
 ---
 
@@ -41,14 +41,14 @@
 
 | 核心维度 | 双卡 V100 实测数据 (`2× V100 PCIe 32GB`) | 核心自研黑科技 |
 | :--- | :--- | :--- |
-| **Qwen3.8-Flash 四路并发 (C4)** | **`338.8 tok/s`**（人均 **`84.7 tok/s`** 峰值）· **`309.0 tok/s`**（20 轮压测均值） | 4-Token 共享专家去重 (`base+=4`) + 12 节点 `TreeWY` |
-| **Qwen3.8-Flash 单路无损解码 (`PLE=1L`)** | **散文 `92.3`** · **代码 `147.8`** · **JSON `192.4 tok/s`**（`T=0.6`, `TVD=0`） | 全量 28.8 GB Layer-1 PLE + 原生 BF16 `output_hc_*` + `TreeWY` |
-| **Qwen3.8-Flash 视觉与 `>8K` 长文** | **视觉 `150.9 tok/s`** · **`14.3K` 长文 `140.1 tok/s`**（热复用 **`45.0 ms`**） | Qwen3-VL + HMMA.884 FA2 (`M>=16`) + 单项 LRU CUDA Graph |
-| **零 PCIe 显存 L1 前缀缓存** | **Agent `2.5K # Tools` `46.9 ms`** (`40.5×`) · **`32K` 多轮 `200.2 ms`** (`66.9×`) | 2 槽 VRAM L1 缓存 + `62%` 双卡非对称 Prefill (`99.4%` 重叠) |
-| **Qwen3.8-Flash 冷 Prefill + NIAH** | **`24.9K`: `2,766.8 tok/s`** · **`60K`: `2,314.5 tok/s`** · **`132K`: `1,519.4 tok/s`** (NIAH 100%) | 单 KV 头 cuBLAS `qb=1024 kv=2048` 跳过重缩放 + Layer-1 PLE + 精确 `YaRN=1.00x` |
+| **Qwen3.8-Flash 四路并发 (C4)** | **JSON `387.2`**（人均 **`96.8`**）· **代码 `323.7`**（人均 **`80.9`**）· **散文 `223.4 tok/s`** | 4-Token 共享专家去重 + 128-bit MT-BF16 GEMV + 12 节点 `TreeWY` |
+| **Qwen3.8-Flash 单路无损解码 (`PLE=1L`)** | **散文 `101.3`** · **代码 `169.0`** · **JSON `203.0 / 222.0 tok/s`**（`TVD=0`） | 全量 28.8 GB mmap Layer-1 PLE (`MADV_HUGEPAGE`) + 向量化 BF16 + `TreeWY` |
+| **Qwen3.8-Flash 64K 稀疏解码与视觉** | **`64K` 解码 `60.8–62.7 tok/s`** · **视觉 `150.9 tok/s`** · **16K/64K/132K NIAH 100%** | 原生 48 张量 QSA 块稀疏 Top-512（`34 B/tok`, `102 MiB/卡`）+ Qwen3-VL |
+| **零 PCIe 显存 L1 前缀缓存** | **Agent `3K` 热复用 `55.2 ms`** (`34.6×`) · **`32K` 多轮 `200.2 ms`** (`66.9×`) | VRAM L1 GDN+PLE 缓存 + 零 PCIe QSA 跳过 + `2K` 2-Chunk 切分 |
+| **Qwen3.8-Flash 冷 Prefill (2K → 132K)** | **`2K`: `1,907.5`** · **`16K`: `2,864.7`** · **`24.9K`: `2,797.7`** · **`64K`: `2,505.8`** · **`132K`: `1,999.4 tok/s`** | 稠密 HMMA (`<=28K`) + 零同步块稀疏 Top-512 (`>28K`, 132K `+45.6%`) |
 | **Hy4.1 1M 百万上下文与 1080P OCR** | **`1,048,576` (1M) `100.0%` 全热专家** · **`1920×1080` 逐字零误差 OCR** | `34 B/tok` 池化 Indexer + `8.45 GB` 主机内存 KV + `O(1)` Flash-MHA |
-| **Volta `sm_70` 内核品质与长稳** | **`785 / 785` 全零溢出 (`0 Spill`)** · **`25/25`** 单测 · **20 轮并发压测零错** | 原生 CUDA 12.4 + 纯 Rust（零外部依赖，零死内核，`0` 警告） |
-| **生产级 API 协议兼容** | **OpenAI `/v1/chat/completions` + Anthropic `/v1/messages`** | SSE 流式、并发工具调用、`/tokenize`、视觉 Base64/URL、思考防截断 |
+| **Volta `sm_70` 内核品质与长稳** | **`821 / 821` 全零溢出 (`0 Spill`)** · **`26/26`** 单测 · **6/6 防死循环全通** | 原生 CUDA 12.4 + 纯 Rust（零外部依赖，零死 FFI，`0` 警告） |
+| **生产级 API 协议兼容** | **OpenAI `/v1/chat/completions` + Anthropic `/v1/messages`** | SSE 流式、工具防死循环、`/tokenize`、视觉 Base64/URL、思考防截断 |
 
 ---
 
@@ -64,15 +64,15 @@
 
 | 测试场景 | 并发 | 配置 / 上下文 | 首字 TTFT / 提速 | **实测吞吐** | 核心亮点 |
 | :--- | :---: | :---: | ---: | ---: | :--- |
-| **单路散文（`T=0.0` / `T=0.6`, `TVD=0`）** | `C1` | `256 tok` | — | **`134.3` / `134.5 tok/s`** | 12 节点 `TreeWY`（精确斜率 `+2.40 ms/节点`） |
-| **单路代码生成（默认 OAI / LRU / HTML）** | `C1` | `256–1232 tok` | — | **`158.4 – 174.9 tok/s`** | 默认 `174.9`、LRU `166.8`、HTML `162.3 tok/s` |
-| **单路结构化 JSON（`T=0.0` / `T=0.6`）** | `C1` | `256 tok` | — | **`241.4` / `222.9 tok/s`** | `K=11` 零新增主模型显存 |
-| **四路并发（`4×256`, 默认 / 50 轮稳态）** | `C4` | `4 × 256` | — | **`321.7` / `310.8 tok/s`** | 人均 **`80.4 tok/s`**，4-Token MoE 去重，零衰减 |
-| **单路视觉理解（`Qwen3-VL`, `128px`）** | `C1` | Pass 1 / Pass 2 | — | **`145.8` / `150.9 tok/s`** | 原生 BF16 `mmproj` + Base64 图文问答 |
-| **单路 `>8K` 长上下文解码（`14.3K`）** | `C1` | `14,300 tok` | 热复用 **`45.0 ms`** | **`140.1 tok/s`** | HMMA.884 FA2 门槛下探至 `M >= 16` |
-| **Agent `2.5K # Tools` 新会话首字** | `C1` | `2,500 tok` | **`46.9 ms`** (`32.9 ms` P2) | **`40.5×` 提速** | 零 PCIe 显存 L1（`vram_l1_slots=2`） |
-| **32K 多轮追问首字（去 `<think>` 历史）** | `C1` | `32,768 tok` | **`200.2 ms`**（峰值 `199.9 ms`） | **`66.9×` 提速** | 精确不变边界前缀零重算命中 |
-| **24.9K / 60K / 132K 冷 Prefill + NIAH** | `C1` | `24.9K` / `60K` / `132K` | — | **`2,766.8` / `2,314.5` / `1,519.4 tok/s`** | 100% 精准召回 (`VOLTA-84219`, `HBM2-59317`) · PLE=1L + `YaRN=1.00x` |
+| **单路散文（英文 / 中文，`T=0.0`, `PLE=1L`）** | `C1` | `256 tok` | `114.7 / 103.7 ms` | **`101.3` / `98.5 tok/s`** | 128-bit MT-BF16 + 锁页乒乓 DMA + `TreeWY` |
+| **单路代码 / 默认思考（`T=0.0`）** | `C1` | `256 / 512 tok` | `103.1 / 100.4 ms` | **`169.0` / `128.4 tok/s`** | 纯解码（端到端 `158.8` / `125.5`），`TVD=0` |
+| **单路结构化 JSON（`T=0.0` / `T=0.6`）** | `C1` | `256 tok` | `104.6 / 105.8 ms` | **`203.0` / `222.0 tok/s`** | 峰值 `228.2 tok/s`，`TreeWY` (`K=11`) |
+| **C2 / C4 代码并发（`2×256` / `4×256`）** | `C2` / `C4` | `512 / 1,024 tok` | `163.1 / 200.7 ms` | **`216.6` / `323.7 tok/s`** | 人均 `108.3` / **`80.9 tok/s`**，4-Token MoE 去重 |
+| **C4 JSON / 散文并发（`4×256`）** | `C4` | `4 × 256` | `211.3 / 187.5 ms` | **`387.2` / `223.4 tok/s`** | 人均 **`96.8`** / `55.9 tok/s`，零 OOM |
+| **64K 长文稀疏解码（`128 tok`）与视觉** | `C1` | `64K` / `Qwen3-VL` | — | **`60.8–62.7`** / **`150.9 tok/s`** | CUDA 图化 `__dp4a` Top-512 稀疏解码 + BF16 视觉 |
+| **Agent `3K` 热前缀 / `32K` 多轮追问** | `C1` | `3,023` / `32,768 tok` | **`55.2 ms`** / **`200.2 ms`** | **`34.6×`** / **`66.9×` 提速** | 零 PCIe VRAM L1 (`vram_l1_slots=1`) + QSA 跳过 |
+| **冷 Prefill（`2K` / `8K` / `16K` / `24.9K`）** | `C1` | `2K–24.9K` | `1.07s` / `3.03s` / `5.60s` / `8.91s` | **`1,907.5` / `2,652.5` / `2,864.7` / `2,797.7 tok/s`** | `2K` 2-Chunk 切分 (`+7.0%`) + 稠密 HMMA (`<=28K`) |
+| **超长冷 Prefill（`64K` / `132K`）+ NIAH** | `C1` | `64K` / `132K` | `25.55s` / `66.04s` | **`2,505.8` / `1,999.4 tok/s`** | 132K **`+45.6%`** · `16K/64K/132K` NIAH 100% PASS |
 
 ### 2. `Hy4.1-flash-Unbound` — C1 单路与 C2 / C4 多路并发实测（`4×32K = 128K`）
 
@@ -120,7 +120,7 @@ QiangDong-V100 专为 **无 NVLink（`P2P = 0`）的平民级双卡 V100 PCIe �
 | **双卡互联拓扑** | 跨 QPI `SYS`（`GPU 0 → NUMA 0`，`GPU 1 → NUMA 1`，**`P2P = 0`**） | PCIe Gen3 ×16 聚合 **`21.18 / 22.13 GB/s`** · 锁页邮箱 **`15.16 µs/hop`**（比 `cudaMemcpyPeer` 快 **`2.55×`**） |
 | **CPU** | 双路 Intel Xeon E5 Haswell-EP（X99，`24–32` 核 / `48` 线程，AVX2+FMA3） | 主控绑定 Socket-0 + 多核并行 AVX2/FMA3 Engram 查表与 `O(N)` LUT 汇聚 |
 | **主机内存** | **`256 GB` 双路 NUMA DDR3-1333 ECC 内存**（每路 `128 GB`） | 托管 4 层 `RAM-IQ4_NL` Engram（**`0.00 ms`** 停顿）+ 仅占 **`8.45 GB`**（`3.3%`）即可承载 **1M 完整 DSA KV** |
-| **编译与运行栈** | Ubuntu Linux · CUDA 12.4 (`sm_70`) · GCC 13 · Rust Stable | **零外部 Cargo 依赖** · `RUSTFLAGS='-D warnings'` 零警告 · **`793/793` 全零溢出 SASS** |
+| **编译与运行栈** | Ubuntu Linux · CUDA 12.4 (`sm_70`) · GCC 13 · Rust Stable | **零外部 Cargo 依赖** · `RUSTFLAGS='-D warnings'` 零警告 · **`821/821` 全零溢出 SASS** |
 
 ---
 

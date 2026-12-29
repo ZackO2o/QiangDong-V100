@@ -1482,6 +1482,50 @@ int qd_ple_conv_add_tree(
     float* h4, int M, int C
 );
 
+// Native Qwen4Exp 48-Tensor QSA Block-Sparse Indexer (r=4, top_k=2048 -> 512 blocks + tail)
+int qd_qsa_idx_append_pool(
+    QdRuntimeHandle* rt, int gpu_slot,
+    const float* k_raw, const float* k_norm_w,
+    float* idx_tail, void* idx_k_cache,
+    int start_pos, int M, int rope_dim, float freq_base, float eps
+);
+int qd_qsa_idx_append_batch_graph(
+    QdRuntimeHandle* rt, int gpu_slot,
+    const float* k_raw, const float* k_norm_w,
+    void* const* tail_tbl, void* const* cache_tbl,
+    const QdBatchStepMeta* meta, int B, int S, int rope_dim, float freq_base, float eps
+);
+int qd_qsa_idx_commit_tree(
+    QdRuntimeHandle* rt, int gpu_slot,
+    const float* tree_k_raw, const float* k_norm_w,
+    float* idx_tail, void* idx_k_cache,
+    int start_pos, QdSlotLens16 src_offs, int acc,
+    int rope_dim, float freq_base, float eps
+);
+int qd_qsa_sparse_prefill_attn(
+    QdRuntimeHandle* rt, int gpu_slot,
+    const float* q, const float* q_idx_raw, const float* q_norm_w,
+    const void* k_cache_q8, const void* v_cache_q8, const void* idx_k_cache_q8,
+    float* out, int M, int start_pos, int n_heads, int n_kv_heads, int head_dim,
+    int top_k_blks, int rope_dim, float freq_base, float eps
+);
+int qd_qsa_sparse_batch_attn_graph(
+    QdRuntimeHandle* rt, int gpu_slot,
+    const float* q, const float* q_idx_raw, const float* q_norm_w,
+    void* const* k_tbl, void* const* v_tbl, void* const* idx_k_tbl,
+    const QdBatchStepMeta* d_meta, float* out,
+    int B, int S, int n_heads, int n_kv_heads, int head_dim,
+    int top_k_blks, int rope_dim, float freq_base, float eps
+);
+int qd_qsa_sparse_tree_attn_dmeta(
+    QdRuntimeHandle* rt, int gpu_slot,
+    const float* q, const float* q_idx_raw, const float* q_norm_w,
+    const void* k_cache_q8, const void* v_cache_q8, const void* idx_k_cache_q8,
+    const QdTreeMeta* d_meta, float* out,
+    int M_q, int n_heads, int n_kv_heads, int head_dim,
+    int top_k_blks, int rope_dim, float freq_base, float eps
+);
+
 #ifdef __cplusplus
 }
 #endif

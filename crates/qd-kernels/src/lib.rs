@@ -255,6 +255,12 @@ extern "C" {
     fn qd_ple_conv_add_seq(rt: *mut QdRuntimeHandle, gpu_slot: c_int, normed: *const f32, gated: *const f32, conv_w: *const f32, conv_state: *mut f32, h4: *mut f32, m: c_int, c: c_int) -> c_int;
     fn qd_ple_conv_add_batch_graph(rt: *mut QdRuntimeHandle, gpu_slot: c_int, normed: *const f32, gated: *const f32, conv_w: *const f32, state_tbl: *const *mut c_void, snap_tbl: *const *mut c_void, snap_stride: c_int, meta: *const QdBatchStepMeta, h4: *mut f32, b: c_int, s: c_int, c: c_int) -> c_int;
     fn qd_ple_conv_add_tree(rt: *mut QdRuntimeHandle, gpu_slot: c_int, normed: *const f32, gated: *const f32, conv_w: *const f32, conv_state: *mut f32, snap_tbl: *const *mut c_void, tmeta: *const QdTreeMeta, h4: *mut f32, m: c_int, c: c_int) -> c_int;
+    fn qd_qsa_idx_append_pool(rt: *mut QdRuntimeHandle, gpu_slot: c_int, k_raw: *const f32, k_norm_w: *const f32, idx_tail: *mut f32, idx_k_cache: *mut c_void, start_pos: c_int, m: c_int, rope_dim: c_int, freq_base: f32, eps: f32) -> c_int;
+    fn qd_qsa_idx_append_batch_graph(rt: *mut QdRuntimeHandle, gpu_slot: c_int, k_raw: *const f32, k_norm_w: *const f32, tail_tbl: *const *mut c_void, cache_tbl: *const *mut c_void, meta: *const QdBatchStepMeta, b: c_int, s: c_int, rope_dim: c_int, freq_base: f32, eps: f32) -> c_int;
+    fn qd_qsa_idx_commit_tree(rt: *mut QdRuntimeHandle, gpu_slot: c_int, tree_k_raw: *const f32, k_norm_w: *const f32, idx_tail: *mut f32, idx_k_cache: *mut c_void, start_pos: c_int, src_offs: QdSlotLens16, acc: c_int, rope_dim: c_int, freq_base: f32, eps: f32) -> c_int;
+    fn qd_qsa_sparse_prefill_attn(rt: *mut QdRuntimeHandle, gpu_slot: c_int, q: *const f32, q_idx_raw: *const f32, q_norm_w: *const f32, k_cache_q8: *const c_void, v_cache_q8: *const c_void, idx_k_cache_q8: *const c_void, out: *mut f32, m: c_int, start_pos: c_int, n_heads: c_int, n_kv_heads: c_int, head_dim: c_int, top_k_blks: c_int, rope_dim: c_int, freq_base: f32, eps: f32) -> c_int;
+    fn qd_qsa_sparse_batch_attn_graph(rt: *mut QdRuntimeHandle, gpu_slot: c_int, q: *const f32, q_idx_raw: *const f32, q_norm_w: *const f32, k_tbl: *const *mut c_void, v_tbl: *const *mut c_void, idx_k_tbl: *const *mut c_void, d_meta: *const QdBatchStepMeta, out: *mut f32, b: c_int, s: c_int, n_heads: c_int, n_kv_heads: c_int, head_dim: c_int, top_k_blks: c_int, rope_dim: c_int, freq_base: f32, eps: f32) -> c_int;
+    fn qd_qsa_sparse_tree_attn_dmeta(rt: *mut QdRuntimeHandle, gpu_slot: c_int, q: *const f32, q_idx_raw: *const f32, q_norm_w: *const f32, k_cache_q8: *const c_void, v_cache_q8: *const c_void, idx_k_cache_q8: *const c_void, d_meta: *const QdTreeMeta, out: *mut f32, m_q: c_int, n_heads: c_int, n_kv_heads: c_int, head_dim: c_int, top_k_blks: c_int, rope_dim: c_int, freq_base: f32, eps: f32) -> c_int;
     fn qd_qsa_split_q_gate(rt: *mut QdRuntimeHandle, gpu_slot: c_int, q_full: *const f32, q_out: *mut f32, gate_out: *mut f32, m: c_int, n_heads: c_int, head_dim: c_int) -> c_int;
     fn qd_qsa_apply_sigmoid_gate(rt: *mut QdRuntimeHandle, gpu_slot: c_int, attn_out: *mut f32, gate: *const f32, n: c_int) -> c_int;
     fn qd_set_rope_yarn(scale: f32, orig_ctx: c_int);
@@ -892,6 +898,54 @@ impl CudaRuntime {
         { ck(unsafe { qd_ple_conv_add_tree(self.handle, gpu_slot as c_int, normed, gated, conv_w, conv_state, snap_tbl, tmeta, h4, m as c_int, c as c_int) }, "qd_ple_conv_add_tree") }
         #[cfg(not(feature = "cuda_linked"))]
         { let _ = (gpu_slot, normed, gated, conv_w, conv_state, snap_tbl, tmeta, h4, m, c); Err(QdError::Cuda(-1, "No CUDA".into())) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_idx_append_pool(&self, gpu_slot: usize, k_raw: *const f32, k_norm_w: *const f32, idx_tail: *mut f32, idx_k_cache: *mut c_void, start_pos: usize, m: usize, rope_dim: usize, freq_base: f32, eps: f32) -> Result<()> {
+        #[cfg(feature = "cuda_linked")]
+        { ck(unsafe { qd_qsa_idx_append_pool(self.handle, gpu_slot as c_int, k_raw, k_norm_w, idx_tail, idx_k_cache, start_pos as c_int, m as c_int, rope_dim as c_int, freq_base, eps) }, "qd_qsa_idx_append_pool") }
+        #[cfg(not(feature = "cuda_linked"))]
+        { let _ = (gpu_slot, k_raw, k_norm_w, idx_tail, idx_k_cache, start_pos, m, rope_dim, freq_base, eps); Err(QdError::Cuda(-1, "No CUDA".into())) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_idx_append_batch_graph(&self, gpu_slot: usize, k_raw: *const f32, k_norm_w: *const f32, tail_tbl: *const *mut c_void, cache_tbl: *const *mut c_void, meta: *const QdBatchStepMeta, b: usize, s: usize, rope_dim: usize, freq_base: f32, eps: f32) -> Result<()> {
+        #[cfg(feature = "cuda_linked")]
+        { ck(unsafe { qd_qsa_idx_append_batch_graph(self.handle, gpu_slot as c_int, k_raw, k_norm_w, tail_tbl, cache_tbl, meta, b as c_int, s as c_int, rope_dim as c_int, freq_base, eps) }, "qd_qsa_idx_append_batch_graph") }
+        #[cfg(not(feature = "cuda_linked"))]
+        { let _ = (gpu_slot, k_raw, k_norm_w, tail_tbl, cache_tbl, meta, b, s, rope_dim, freq_base, eps); Err(QdError::Cuda(-1, "No CUDA".into())) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_idx_commit_tree(&self, gpu_slot: usize, tree_k_raw: *const f32, k_norm_w: *const f32, idx_tail: *mut f32, idx_k_cache: *mut c_void, start_pos: usize, src_offs: QdSlotLens16, acc: usize, rope_dim: usize, freq_base: f32, eps: f32) -> Result<()> {
+        #[cfg(feature = "cuda_linked")]
+        { ck(unsafe { qd_qsa_idx_commit_tree(self.handle, gpu_slot as c_int, tree_k_raw, k_norm_w, idx_tail, idx_k_cache, start_pos as c_int, src_offs, acc as c_int, rope_dim as c_int, freq_base, eps) }, "qd_qsa_idx_commit_tree") }
+        #[cfg(not(feature = "cuda_linked"))]
+        { let _ = (gpu_slot, tree_k_raw, k_norm_w, idx_tail, idx_k_cache, start_pos, src_offs, acc, rope_dim, freq_base, eps); Err(QdError::Cuda(-1, "No CUDA".into())) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_sparse_prefill_attn(&self, gpu_slot: usize, q: *const f32, q_idx_raw: *const f32, q_norm_w: *const f32, k_cache_q8: *const c_void, v_cache_q8: *const c_void, idx_k_cache_q8: *const c_void, out: *mut f32, m: usize, start_pos: usize, n_heads: usize, n_kv_heads: usize, head_dim: usize, top_k_blks: usize, rope_dim: usize, freq_base: f32, eps: f32) -> Result<()> {
+        #[cfg(feature = "cuda_linked")]
+        { ck(unsafe { qd_qsa_sparse_prefill_attn(self.handle, gpu_slot as c_int, q, q_idx_raw, q_norm_w, k_cache_q8, v_cache_q8, idx_k_cache_q8, out, m as c_int, start_pos as c_int, n_heads as c_int, n_kv_heads as c_int, head_dim as c_int, top_k_blks as c_int, rope_dim as c_int, freq_base, eps) }, "qd_qsa_sparse_prefill_attn") }
+        #[cfg(not(feature = "cuda_linked"))]
+        { let _ = (gpu_slot, q, q_idx_raw, q_norm_w, k_cache_q8, v_cache_q8, idx_k_cache_q8, out, m, start_pos, n_heads, n_kv_heads, head_dim, top_k_blks, rope_dim, freq_base, eps); Err(QdError::Cuda(-1, "No CUDA".into())) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_sparse_batch_attn_graph(&self, gpu_slot: usize, q: *const f32, q_idx_raw: *const f32, q_norm_w: *const f32, k_tbl: *const *mut c_void, v_tbl: *const *mut c_void, idx_k_tbl: *const *mut c_void, d_meta: *const QdBatchStepMeta, out: *mut f32, b: usize, s: usize, n_heads: usize, n_kv_heads: usize, head_dim: usize, top_k_blks: usize, rope_dim: usize, freq_base: f32, eps: f32) -> Result<()> {
+        #[cfg(feature = "cuda_linked")]
+        { ck(unsafe { qd_qsa_sparse_batch_attn_graph(self.handle, gpu_slot as c_int, q, q_idx_raw, q_norm_w, k_tbl, v_tbl, idx_k_tbl, d_meta, out, b as c_int, s as c_int, n_heads as c_int, n_kv_heads as c_int, head_dim as c_int, top_k_blks as c_int, rope_dim as c_int, freq_base, eps) }, "qd_qsa_sparse_batch_attn_graph") }
+        #[cfg(not(feature = "cuda_linked"))]
+        { let _ = (gpu_slot, q, q_idx_raw, q_norm_w, k_tbl, v_tbl, idx_k_tbl, d_meta, out, b, s, n_heads, n_kv_heads, head_dim, top_k_blks, rope_dim, freq_base, eps); Err(QdError::Cuda(-1, "No CUDA".into())) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_sparse_tree_attn_dmeta(&self, gpu_slot: usize, q: *const f32, q_idx_raw: *const f32, q_norm_w: *const f32, k_cache_q8: *const c_void, v_cache_q8: *const c_void, idx_k_cache_q8: *const c_void, d_meta: *const QdTreeMeta, out: *mut f32, m_q: usize, n_heads: usize, n_kv_heads: usize, head_dim: usize, top_k_blks: usize, rope_dim: usize, freq_base: f32, eps: f32) -> Result<()> {
+        #[cfg(feature = "cuda_linked")]
+        { ck(unsafe { qd_qsa_sparse_tree_attn_dmeta(self.handle, gpu_slot as c_int, q, q_idx_raw, q_norm_w, k_cache_q8, v_cache_q8, idx_k_cache_q8, d_meta, out, m_q as c_int, n_heads as c_int, n_kv_heads as c_int, head_dim as c_int, top_k_blks as c_int, rope_dim as c_int, freq_base, eps) }, "qd_qsa_sparse_tree_attn_dmeta") }
+        #[cfg(not(feature = "cuda_linked"))]
+        { let _ = (gpu_slot, q, q_idx_raw, q_norm_w, k_cache_q8, v_cache_q8, idx_k_cache_q8, d_meta, out, m_q, n_heads, n_kv_heads, head_dim, top_k_blks, rope_dim, freq_base, eps); Err(QdError::Cuda(-1, "No CUDA".into())) }
     }
 
     pub fn qsa_split_q_gate(&self, gpu_slot: usize, q_full: *const f32, q_out: *mut f32, gate_out: *mut f32, m: usize, nh: usize, hd: usize) -> Result<()> {
